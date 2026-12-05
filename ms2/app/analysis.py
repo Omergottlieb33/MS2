@@ -25,7 +25,9 @@ from ms2.gene_expression.expression_matrix import FIXED_NAME, RESULTS_NAME
 
 MAX_DEPTH = 6        # folders below a root searched for results
 CACHE_DIR = '_cache'
-REGION_ROOT = '/zjbd/zd1/shechtmanlab/omer/ms2_web'     # the page saves ROIs and segments in its region_and_segment/<date>/
+# the page saves ROIs and segments in its region_and_segment/<date>/; MS2_REGION_ROOT sets it
+# on a new server (scripts/set_region_dir.sh)
+REGION_ROOT = os.environ.get('MS2_REGION_ROOT', '/zjbd/zd1/shechtmanlab/omer/ms2_web')
 # every cell tracked >= 10 frames, measured again beside tracks whose results were limited to
 # an ROI; it replaces those results in the list
 ALL_CELLS_DIR = 'gene_expression_all'

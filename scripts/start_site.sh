@@ -17,6 +17,8 @@
 #                         if the file is missing, the Analysis page shows only users' runs)
 #   MS2_ANALYSIS_SAVES    saved analyses                 (default ~/ms2_analysis_saves)
 #   MS2_HOST              address to listen on           (default 0.0.0.0: other computers)
+#   MS2_REGION_ROOT       folder whose region_and_segment/ holds the saved segments
+#                         (set it with scripts/set_region_dir.sh)
 
 set -euo pipefail
 . "$(dirname "$0")/_site_common.sh"
@@ -31,6 +33,7 @@ WORKSPACE=${MS2_WORKSPACE:-$HOME/ms2_web}
 ANALYSIS_FOLDERS=${MS2_ANALYSIS_FOLDERS:-$HOME/ms2_analysis_folders.txt}
 ANALYSIS_SAVES=${MS2_ANALYSIS_SAVES:-$HOME/ms2_analysis_saves}
 HOST=${MS2_HOST:-0.0.0.0}
+if [ -n "${MS2_REGION_ROOT:-}" ]; then export MS2_REGION_ROOT; fi   # read by the site's Python
 SHARED_ENV=/zjbd/zd1/shechtmanlab/conda_envs/ms2
 
 # ---------------------------------------------------------------- port free?
