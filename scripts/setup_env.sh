@@ -30,17 +30,25 @@ else
     exists() { [ -n "$(env_dir)" ]; }
 fi
 
-if exists; then
-    say "env $TARGET exists: updating it from environment.yml"
-    conda env update "${WHERE[@]}" -f environment.yml
-else
-    say "creating env $TARGET from environment.yml (this takes a while)"
-    conda env create "${WHERE[@]}" -f environment.yml
+if ! exists; then
+    say "creating env $TARGET"
+    conda create -y "${WHERE[@]}" python=3.12 "numpy>=1.24,<2" pip setuptools cython
 fi
-
 [ -n "${ENV_DIR:-}" ] || ENV_DIR=$(env_dir)
 PY=$ENV_DIR/bin/python
 [ -x "$PY" ] || die "no python at $PY: the env wasn't built"
+
+# findmaxima2d's setup imports numpy and Cython, which pip's isolated build doesn't have: build
+# it with the env's own first, so environment.yml then finds it installed.
+if ! "$PY" -c 'import findmaxima2d' 2>/dev/null; then
+    say "installing findmaxima2d"
+    "$PY" -c 'import numpy, setuptools, Cython' 2>/dev/null ||
+        conda install -y "${WHERE[@]}" -c conda-forge "numpy>=1.24,<2" setuptools cython
+    "$PY" -m pip install --no-build-isolation findmaxima2d
+fi
+
+say "installing everything in environment.yml (this takes a while)"
+conda env update "${WHERE[@]}" -f environment.yml
 
 say "checking the env ($PY)"
 "$PY" -c 'import ms2.app.server' || die "the ms2 package doesn't import: see the errors above"
