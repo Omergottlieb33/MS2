@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# Make the cell-channel images the Analysis page draws on, for the results that lack one.
+# Make the images the Analysis page reads from a recording, for the results that lack them:
+#   - the cell-channel image it draws on (SUM_C2-<rec>.tif, the cell channel summed over Z).
+#     Without it the result is grey: "no cell-channel image was found to draw on"
+#   - the background-subtracted MS2 stack (C1-<rec>_bg_removed.tif), which its MS2 spots are
+#     read from
 #
 #   bash scripts/make_cell_images.sh DATA_DIR [--dry-run] [RESULTS_FOLDER ...]
 #
-# A result is grey on the page ("no cell-channel image was found to draw on") when its
-# recording has no preprocess/SUM_C2-*.tif and its ROI files point to an image that isn't on
-# this server (e.g. a path on the old server). For each such recording this finds its CZI under
-# DATA_DIR by name (<recording>.czi; the one in the same stage folder if several match) and
-# writes <recording>/preprocess/SUM_C2-<recording>.tif from it: the cell channel summed over Z,
-# what the pipeline makes. Only that image is made, a minute or two per recording.
+# They are missing when the recording has no preprocess/ copy and its ROI files point to images
+# that aren't on this server (e.g. paths on the old server). The page's own lookup decides what is
+# missing. For each such recording this finds its CZI under DATA_DIR by name (<recording>.czi; the
+# one in the same stage folder if several match), reads it once and writes the missing files into
+# <recording>/preprocess/, as the pipeline does. The image takes a minute or two; the MS2
+# background subtraction several minutes more.
 #
 # RESULTS_FOLDER: the folders to check (default: those in ~/ms2_analysis_folders.txt, and the
 # workspace). --dry-run lists what would be made, without making it.
@@ -66,51 +70,73 @@ for root in roots:
         except Exception as e:
             problems.append(f'{csv}: not readable ({e})')
             continue
-        if rec['projection']:
-            continue                    # the page has its image
+        if rec['projection'] and rec['ms2']:
+            continue                    # the page has both
         if not rec['masks_dir']:
             no_tracks += 1              # grey for another reason: no tracks or masks
             continue
-        # where the page looks: preprocess/ of the recording its masks belong to
-        rec_dir = os.path.dirname(os.path.dirname(os.path.abspath(rec['masks_dir'])))
-        if rec_dir in seen:
+        # where the page looks: the image in preprocess/ of the recording its masks belong to,
+        # the MS2 stack in preprocess/ of the result's recording (ms2/app/analysis.py)
+        masks_rec = os.path.dirname(os.path.dirname(os.path.abspath(rec['masks_dir'])))
+        proj_dir = None if rec['projection'] else os.path.join(masks_rec, 'preprocess')
+        ms2_dir = None if rec['ms2'] else os.path.join(rec['rec_dir'], 'preprocess')
+        if (proj_dir, ms2_dir) in seen:
             continue
-        seen.add(rec_dir)
-        name = os.path.basename(rec_dir)
+        seen.add((proj_dir, ms2_dir))
+        name = os.path.basename(masks_rec)
         found = czis.get(name) or czis.get(rec['name']) or []
         if len(found) > 1:
-            stage = os.path.basename(os.path.dirname(rec_dir))
+            stage = os.path.basename(os.path.dirname(masks_rec))
             found = [c for c in found if os.path.basename(os.path.dirname(c)) == stage] or found
+        unwritable = [os.path.dirname(d) for d in (proj_dir, ms2_dir)
+                      if d and not os.access(os.path.dirname(d), os.W_OK)]
         if len(found) != 1:
-            problems.append(f'{rec_dir}: ' + (f'no {name}.czi under {data_dir}' if not found else
+            problems.append(f'{masks_rec}: ' + (f'no {name}.czi under {data_dir}' if not found else
                             'several CZIs match:' + ''.join(f'\n        {c}' for c in found)))
-        elif not os.access(rec_dir, os.W_OK):
-            problems.append(f'{rec_dir}: not writable by you')
+        elif unwritable:
+            problems.append(f'{unwritable[0]}: not writable by you')
         else:
-            todo.append((found[0], os.path.join(rec_dir, 'preprocess')))
+            todo.append((found[0], proj_dir, ms2_dir))
 
-print(f'    {len(todo)} recordings need an image')
+n_img = sum(1 for _, p, _ in todo if p)
+n_ms2 = sum(1 for _, _, m in todo if m)
+print(f'    {len(todo)} recordings need files: {n_img} the cell-channel image, {n_ms2} the MS2 stack')
 made = 0
-for i, (czi, out) in enumerate(todo, 1):
-    print(f'    [{i}/{len(todo)}] {czi}\n        -> {out}', flush=True)
+for i, (czi, proj_dir, ms2_dir) in enumerate(todo, 1):
+    print(f'    [{i}/{len(todo)}] {czi}', flush=True)
+    if proj_dir:
+        print(f'        image     -> {proj_dir}')
+    if ms2_dir:
+        print(f'        MS2 stack -> {ms2_dir}')
     if dry:
         continue
     start = time.time()
     try:
-        from ms2.preprocess import make_projection
-        path = make_projection(czi, out)
+        from ms2.preprocess import (BG_RADIUS, CELL_CHANNEL, MS2_CHANNEL, load_czi,
+                                    projection_path, subtract_background_stack, write_imagej,
+                                    write_projection)
+        stem = os.path.splitext(os.path.basename(czi))[0]
+        data = load_czi(czi)
+        if proj_dir:
+            os.makedirs(proj_dir, exist_ok=True)
+            write_projection(projection_path(proj_dir, stem), data[:, CELL_CHANNEL])
+            print(f'        made SUM_C2-{stem}.tif ({time.time() - start:.0f} s)', flush=True)
+        if ms2_dir:
+            os.makedirs(ms2_dir, exist_ok=True)
+            write_imagej(os.path.join(ms2_dir, f'C1-{stem}_bg_removed.tif'),
+                         subtract_background_stack(data[:, MS2_CHANNEL], BG_RADIUS, None))
+            print(f'        made C1-{stem}_bg_removed.tif ({time.time() - start:.0f} s)', flush=True)
     except Exception as e:
         problems.append(f'{czi}: failed ({e})')
         continue
     made += 1
-    print(f'        made {os.path.basename(path)} in {time.time() - start:.0f} s', flush=True)
 
 if no_tracks:
-    print(f'    {no_tracks} results lack tracks or masks too: an image alone won\'t show them')
+    print(f'    {no_tracks} results lack tracks or masks too: images alone won\'t show them')
 for p in problems:
     print(f'    PROBLEM {p}')
 if dry:
     print('    dry run: nothing made. Run again without --dry-run to make them.')
 else:
-    print(f'    made {made} of {len(todo)}' + ('. Press Refresh on the Analysis page.' if made else ''))
+    print(f'    done {made} of {len(todo)}' + ('. Press Refresh on the Analysis page.' if made else ''))
 EOF
