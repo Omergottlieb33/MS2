@@ -215,8 +215,8 @@
       <button class="dl" data-dl="heatmap">⬇ image</button></div>
     <div class="heat"><canvas id="heat"></canvas></div>
     <p class="hint">Rows: every cell above silent, highest level on top (red lines between levels), then
-      by sample, then by rate. Columns: the position in each sample's stage window, 0 = its start and 1 = its
-      end, so windows of different lengths line up; grey where a cell is not tracked. Colour: signal on a log scale, the floor and below at the bottom.</p>
+      by sample, then by rate. Columns: frames from each window's start; grey where a cell is not tracked
+      or its window has ended. Colour: signal on a log scale, the floor and below at the bottom.</p>
   </section>
 
   <section class="card">
@@ -1826,9 +1826,7 @@ function drawHeatmap(cells) {
     .sort((a, b) => b.level - a.level || a.si - b.si || b.desc.rate - a.desc.rate);
   if (!rows.length) { canvas.width = 600; canvas.height = 30; g.fillStyle = '#888'; g.font = '13px system-ui';
                       g.fillText('No cell above silent with these settings.', 8, 20); return; }
-  // time normalised: every sample's window stretched onto the longest one's columns, 0 = start, 1 = end
   const width = Math.max(...rows.map(x => x.trace.length));
-  const at = (x, j) => x.trace.length < 2 ? x.trace[0] : x.trace[Math.round(j / Math.max(1, width - 1) * (x.trace.length - 1))];
   let vmax = c.floor + 1;
   for (const x of rows) for (const v of x.trace) if (v !== null && v > vmax) vmax = v;
   const lo = Math.log(Math.max(c.floor, 1)), span = Math.log(vmax) - lo || 1;
@@ -1836,7 +1834,7 @@ function drawHeatmap(cells) {
   const img = new ImageData(width, rows.length);
   rows.forEach((x, r) => {
     for (let j = 0; j < width; j++) {
-      const v = at(x, j) ?? null, o = 4 * (r * width + j);
+      const v = j < x.trace.length ? x.trace[j] : null, o = 4 * (r * width + j);
       const rgb = v === null ? [52, 52, 52] : viridis((Math.log(Math.max(v, c.floor, 1)) - lo) / span);
       img.data[o] = rgb[0]; img.data[o + 1] = rgb[1]; img.data[o + 2] = rgb[2]; img.data[o + 3] = 255;
     }
@@ -1863,8 +1861,9 @@ function drawHeatmap(cells) {
     start = r;
   }
   g.fillStyle = '#888'; g.textBaseline = 'alphabetic';
-  for (let k = 0; k <= 10; k += 2) g.fillText((k / 10).toFixed(1), strip + 4 + k / 10 * (width - 1) * colW, H + 16);
-  g.fillText('position in the stage window (0 = start, 1 = end)', strip + 4, H + 33);
+  for (let j = 0; j < width; j += Math.max(1, Math.round(width / 10)))
+    g.fillText(String(j), strip + 4 + j * colW, H + 16);
+  g.fillText('frames from the window start', strip + 4, H + 33);
 }
 
 (async () => {
