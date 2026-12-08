@@ -122,6 +122,35 @@ def test_sample_cells_match_the_comparison():
     passed('a window\'s cells: presence, volume CV, positions as the comparison has them, the middle frame too')
 
 
+def test_cell_track_over_the_window():
+    """The page's zoom-in on one cell: its label and centroid on every window frame, None where
+    it is not tracked, the same as the window's cells have them on its start, middle and end."""
+    from ms2.app.analysis import cell_track
+    with tempfile.TemporaryDirectory() as root:
+        pipeline_result(root)
+        rec = discover([root])[0]
+        d = sample_data(rec, 1, 4, root)
+        for c in d['cells']:
+            track = cell_track(rec, c['cell'], 1, 4, root)
+            assert [p['t'] for p in track] == [1, 2, 3, 4], track
+            by_t = {p['t']: p for p in track}
+            for t, at, label in ((1, 'at_start', 'label_start'), (3, 'at_mid', 'label_mid'),
+                                 (4, 'at_end', 'label_end')):
+                assert by_t[t]['label'] == c[label], (c['cell'], t)
+                assert (c[at] is None) == (by_t[t]['label'] is None), (c['cell'], t)
+                if c[at] is not None:
+                    assert [by_t[t]['x'], by_t[t]['y']] == c[at], (c['cell'], t)
+        # cell_1 is not tracked on frame 2, cell_2 only from frame 2 on
+        assert cell_track(rec, 'cell_1', 1, 4, root)[1]['label'] is None
+        assert cell_track(rec, 'cell_2', 1, 4, root)[0]['label'] is None
+        try:
+            cell_track(rec, 'cell_99', 1, 4, root)
+            raise AssertionError('an unknown cell was given a track')
+        except KeyError:
+            pass
+    passed('one cell over the window: its label and position per frame, as the window\'s cells have them')
+
+
 def test_ladder_cuts_reproduce_kmeans():
     """The rate cuts the page's sliders start from give exactly the levels KMeans fitted, and
     moving a cut moves only the cells it passes."""
@@ -322,6 +351,29 @@ def test_emitters_per_frame():
         assert sorted(got[1]) == [['cell_3', 10.0, 4.0, 31.0], ['cell_7', 2.0, 9.0, 21.0]], got
         assert got[4] == [['cell_3', 11.0, 5.0, 52.0]], got
     passed("the accepted MS2 emitters are read per frame, the unfiltered peaks not")
+
+
+def test_ms2_scale_from_the_accepted_spots():
+    """The zoom-in's fixed MS2 scale: the median of the brightest pixel (through z, 3 x 3) at each
+    accepted emitter; with none, the middle frame's 99.99th percentile."""
+    from ms2.app.analysis import ms2_scale
+    with tempfile.TemporaryDirectory() as root:
+        rec = pipeline_result(root)
+        g = os.path.join(rec, 'gene_expression')
+        stack = np.ones((6, 3, 16, 16), np.float32)
+        stack[1, 2, 4, 10] = 30                       # spots one pixel off the table's position
+        stack[1, 0, 9, 3] = 20
+        stack[4, 1, 5, 11] = 50
+        path = os.path.join(rec, 'preprocess', 'C1-rec-a_bg_removed.tif')
+        tifffile.imwrite(path, stack)
+        csv = os.path.join(g, RESULTS_NAME)
+        assert ms2_scale(csv, path) == {'spot': 1.0, 'max': 4.0}       # no emitters: the percentile, at least 1
+        with open(os.path.join(g, 'cell_3_data_global_peaks_final.csv'), 'w') as f:
+            f.write('timepoint,x,y,intensity,ellipse_sum,noise\n1,9,4,30.0,31.04,1.5\n4,11,5,50.0,52.0,1.5\n')
+        with open(os.path.join(g, 'cell_7_data_global_peaks_final.csv'), 'w') as f:
+            f.write('timepoint,x,y,intensity,ellipse_sum,noise\n1,2,9,20.0,21.0,1.5\n')
+        assert ms2_scale(csv, path) == {'spot': 30.0, 'max': 120.0}
+    passed('the MS2 zoom-in scale is the typical accepted spot, the same on every frame')
 
 
 def test_ms2_stack_found_in_both_layouts():

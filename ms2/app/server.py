@@ -349,10 +349,11 @@ def segments_state(cmp_dir):
     return {'recordings': rows, 'segments': segments, 'labels': SEGMENT_LABELS}
 
 
-def frame_png(frame, size=512, percentiles=(1, 99.5)):
+def frame_png(frame, size=512, percentiles=(1, 99.5), fixed=None):
     """A frame as a greyscale png, its contrast from the given percentiles (the cell channel's
-    by default); shrunk to fit size, or at full resolution when size is None."""
-    lo, hi = np.percentile(frame, percentiles)
+    by default), or from fixed (lo, hi) values; shrunk to fit size, or at full resolution when
+    size is None."""
+    lo, hi = fixed if fixed else np.percentile(frame, percentiles)
     img = Image.fromarray((np.clip((frame - lo) / max(hi - lo, 1e-9), 0, 1) * 255).astype(np.uint8))
     if size:
         img.thumbnail((size, size))
@@ -363,6 +364,7 @@ def frame_png(frame, size=512, percentiles=(1, 99.5)):
 
 _resolved = {}
 _emitters = {}          # a result's accepted MS2 emitters, read while its matrix is unchanged
+_ms2_scales = {}        # a recording's fixed MS2 display scale, while its stack and matrix are unchanged
 KMEANS_LOCK = threading.Lock()
 
 
@@ -379,9 +381,10 @@ def warm_up():
 
 
 def analysis_recording(csv_path):
-    """A result's inputs (analysis.resolve), remembered while its matrix is unchanged."""
+    """A result's inputs (analysis.resolve), remembered while its matrix is unchanged; looked for
+    again while its image or MS2 stack is missing, so files made later (make_cell_images.sh) show."""
     key = (os.path.abspath(csv_path), os.path.getmtime(csv_path))
-    if key not in _resolved:
+    if key not in _resolved or not (_resolved[key]['projection'] and _resolved[key]['ms2']):
         _resolved[key] = analysis.resolve(csv_path)
     return _resolved[key]
 
@@ -550,6 +553,13 @@ class Handler(viewer.Handler):
                 self._json(analysis.sample_data(rec, int(q['t0']), int(q['t1']),
                                                 os.path.join(a.saves(self.user), 'analyses'),
                                                 int(q['tm']) if q.get('tm') else None))
+            elif url.path == '/api/analysis/cell':
+                a.check_read(q['csv'], self.user)
+                rec = analysis_recording(q['csv'])
+                if not rec['tracklets'] or not rec['masks_dir']:
+                    raise FileNotFoundError(f'the tracks or masks of {q["csv"]} were not found')
+                self._json(analysis.cell_track(rec, q['cell'], int(q['t0']), int(q['t1']),
+                                               os.path.join(a.saves(self.user), 'analyses')))
             elif url.path == '/api/analysis/labels':
                 a.check_read(q['csv'], self.user)
                 rec = analysis_recording(q['csv'])
@@ -616,8 +626,20 @@ class Handler(viewer.Handler):
                 if not 0 <= t < len(stack):
                     raise ValueError(f'frame {t} is outside 0..{len(stack) - 1}')
                 frame = stack[t] if stack.ndim == 3 else stack[t].max(axis=0)
-                self._send(frame_png(np.asarray(frame, dtype=float), int(q.get('size', 512)) or None, (50, 99.9)),
+                # lo and hi: a fixed range, the same on every frame (the cell zoom-in's)
+                fixed = (float(q['lo']), float(q['hi'])) if q.get('hi') else None
+                self._send(frame_png(np.asarray(frame, dtype=float), int(q.get('size', 512)) or None, (50, 99.9), fixed),
                            'image/png', cache=True)
+            elif url.path == '/api/analysis/ms2scale':
+                a.check_read(q['csv'], self.user)
+                rec = analysis_recording(q['csv'])
+                if not rec['ms2']:
+                    raise FileNotFoundError(f'no background-subtracted MS2 stack found for {q["csv"]}')
+                a.check_read(rec['ms2'], self.user)
+                key = (rec['ms2'], os.path.getmtime(rec['ms2']), os.path.abspath(q['csv']), os.path.getmtime(q['csv']))
+                if key not in _ms2_scales:
+                    _ms2_scales[key] = analysis.ms2_scale(q['csv'], rec['ms2'])
+                self._json(_ms2_scales[key])
             elif url.path == '/segments':
                 with open(os.path.join(STATIC, 'segments.html'), 'rb') as f:
                     self._send(f.read(), 'text/html; charset=utf-8')

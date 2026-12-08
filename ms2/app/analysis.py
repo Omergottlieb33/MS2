@@ -249,6 +249,26 @@ def sample_data(rec, t_start, t_end, cache_root, t_mid=None):
     return {'timepoints': [int(t) for t in timepoints], 't_mid': t_mid, 'cells': rows, 'traces': traces}
 
 
+def cell_track(rec, cell, t_start, t_end, cache_root):
+    """One cell over the window, for the page's zoom-in: per frame t its mask label and centroid
+    {t, label, x, y}, or {t, label: None} where it is not tracked."""
+    from ms2.track_diagnostics import cell_properties
+    with open(rec['tracklets']) as f:
+        track = json.load(f).get(cell[len('cell_'):]) if cell.startswith('cell_') else None
+    if track is None:
+        raise KeyError(f'{cell} is not in {rec["tracklets"]}')
+    props = cell_properties(rec['masks_dir'], properties_cache(cache_root, rec['masks_dir']))
+    out = []
+    for t in range(t_start, t_end + 1):
+        label = int(track[t]) if t < len(track) and track[t] > 0 else None
+        if label is not None and label in props.get(t, {}):
+            _, y, x, _ = props[t][label]
+            out.append({'t': t, 'label': label, 'x': round(float(x), 1), 'y': round(float(y), 1)})
+        else:
+            out.append({'t': t, 'label': None})
+    return out
+
+
 def joined_outline(polygons, max_gap=200):
     """One outline around several, [[x, y], ...]: the outlines filled, the gaps between them
     closed by the smallest radius that leaves a single piece (a morphological closing, so nothing
@@ -288,6 +308,29 @@ def joined_roi(segments):
         polys = [o[w] for o in (segments or {}).values() if isinstance(o, dict) and o.get(w)]
         roi[w] = joined_outline(polys) if polys else None
     return roi
+
+
+def ms2_scale(csv_path, ms2_path, n_frames=10):
+    """A fixed display scale for one recording's MS2 stack (brightest through z), the same on every
+    frame so frames can be compared: {'spot': the median brightness at its accepted emitters
+    (3 x 3 around each, on the n_frames frames with the most), 'max': 4 x spot, the top of the
+    range the server sends}.  No emitters: the spot is the 99.99th percentile of the middle frame."""
+    import tifffile
+    stack = tifffile.memmap(ms2_path)
+    project = lambda t: stack[t] if stack.ndim == 3 else stack[t].max(axis=0)
+    found = {t: e for t, e in emitters(csv_path).items() if 0 <= t < len(stack)}
+    values = []
+    for t in sorted(found, key=lambda t: -len(found[t]))[:n_frames]:
+        frame = np.asarray(project(t), dtype=float)
+        for _, x, y, _ in found[t]:
+            x, y = int(round(x)), int(round(y))
+            patch = frame[max(y - 1, 0):y + 2, max(x - 1, 0):x + 2]
+            if patch.size:
+                values.append(patch.max())
+    spot = float(np.median(values)) if values else \
+        float(np.percentile(np.asarray(project(len(stack) // 2), dtype=float), 99.99))
+    spot = max(spot, 1.0)
+    return {'spot': round(spot, 1), 'max': round(4 * spot, 1)}
 
 
 def emitters(csv_path):

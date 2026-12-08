@@ -82,7 +82,13 @@
   .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
   .empty { color: var(--dim); font-size: 13px; padding: 6px 0; }
   .heat { overflow: auto; max-height: 900px; background: #0c0c0c; border: 1px solid #262626; border-radius: 4px; padding: 8px; }
-  .heat canvas { display: block; image-rendering: pixelated; }
+  .heat canvas { display: block; image-rendering: pixelated; cursor: pointer; }
+  .czoom { margin-top: 10px; padding: 10px; border: 1px solid #262626; border-radius: 4px; background: #0c0c0c; }
+  .czImgs { display: flex; gap: 10px; flex-wrap: wrap; margin: 8px 0; }
+  .czImgs canvas { width: 440px; max-width: 100%; aspect-ratio: 1; background: #000; border-radius: 3px; display: block; cursor: grab; }
+  #czTrace { width: 100%; height: 170px; display: block; cursor: crosshair; }
+  #czT { flex: 1; min-width: 200px; }
+  #czMax { width: 160px; vertical-align: middle; }
   .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--dim); }
   .legend i { display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
   table.levels { border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
@@ -216,7 +222,24 @@
     <div class="heat"><canvas id="heat"></canvas></div>
     <p class="hint">Rows: every cell above silent, highest level on top (red lines between levels), then
       by sample, then by rate. Columns: frames from each window's start; grey where a cell is not tracked
-      or its window has ended. Colour: signal on a log scale, the floor and below at the bottom.</p>
+      or its window has ended. Colour: signal on a log scale, the floor and below at the bottom.
+      Click a row to see that cell up close on the frame clicked.</p>
+    <div class="czoom" id="cellZoom" hidden>
+      <div class="row"><b id="czTitle"></b><span class="hint" id="czInfo"></span><button id="czClose">close</button></div>
+      <div class="czImgs">
+        <div><div class="hint">cell channel, summed over z</div><canvas id="czCell" data-z="cz" width="512" height="512"></canvas></div>
+        <div><div class="hint">MS2 channel, background subtracted, brightest through z; 0 black, MS2 max white</div><canvas id="czMs2" data-z="cz" width="512" height="512"></canvas></div>
+      </div>
+      <div class="row"><button id="czPrev">◀</button><input type="range" id="czT" min="0" max="0" step="1"><button id="czNext">▶</button>
+        <label title="the MS2 value shown white, the same on every frame">MS2 max <b id="czMaxVal"></b>
+          <input type="range" id="czMax" min="1" max="100" step="0.5"></label></div>
+      <canvas id="czTrace"></canvas>
+      <p class="hint">The cell's outline on the frame shown, on both channels; the MS2 spots are not marked, to judge
+        them by eye. The slider, ◀ ▶ or a click on the trace move through the cell's window; the images follow the
+        cell. The wheel zooms, a drag moves. The MS2 image has one scale for every frame of the recording, so
+        frames compare; it starts with the recording's typical accepted spot white, and MS2 max changes it. Trace: the cell's signal (AU) per frame, the floor dashed red, grey
+        where it is not tracked, the frame shown in white.</p>
+    </div>
   </section>
 
   <section class="card">
@@ -614,7 +637,7 @@ function frameImage(csv, t, full = false) {
   const k = `${csv}|${t}|${full ? 'full' : 512}`;
   if (!frames[k]) {
     frames[k] = new Image();
-    frames[k].onload = () => { drawThumbs(); drawSketches(); drawMidClusters(); };
+    frames[k].onload = () => { drawThumbs(); drawSketches(); drawMidClusters(); drawCellZoom(); };
     frames[k].src = frameUrl(csv, t, full ? 0 : 512);
   }
   return frames[k];
@@ -626,8 +649,8 @@ function ms2Image(csv, t, full = false) {
   const k = `ms2|${csv}|${t}|${full ? 'full' : 512}`;
   if (!frames[k]) {
     frames[k] = new Image();
-    frames[k].onload = () => drawSketches();
-    frames[k].onerror = () => { ms2Failed[csv] = true; drawSketches(); };
+    frames[k].onload = () => { drawSketches(); drawCellZoom(); };
+    frames[k].onerror = () => { ms2Failed[csv] = true; drawSketches(); drawCellZoom(); };
     frames[k].src = `/api/analysis/ms2frame?csv=${enc(csv)}&t=${t}&size=${full ? 0 : 512}`;
   }
   return frames[k];
@@ -731,7 +754,7 @@ const drafts = {};
 const draft = key => drafts[key] || (drafts[key] = {pts: [], closed: false});
 
 // ── zoom: the wheel zooms about the cursor, a drag moves, a double-click fits ──
-function redrawZoomed(key) { key.startsWith('th|') ? drawThumbs() : key.startsWith('mc|') ? drawMidClusters() : drawSketches(); }
+function redrawZoomed(key) { key === 'cz' ? drawCellZoom() : key.startsWith('th|') ? drawThumbs() : key.startsWith('mc|') ? drawMidClusters() : drawSketches(); }
 let drag = null, dragged = false;
 document.addEventListener('wheel', e => {
   const cv = e.target.closest && e.target.closest('canvas[data-z]');
@@ -864,7 +887,7 @@ function labelImage(csv, t) {
     Object.assign(entry, {ready: true, W, H, idx: Int32Array.from(idx), lab, off: document.createElement('canvas'),
                           n: new Set(idx.map(i => lab[i])).size});           // cells segmented on the frame
     entry.off.width = W; entry.off.height = H;
-    drawSketches(); drawMidClusters();
+    drawSketches(); drawMidClusters(); drawCellZoom();
   };
   img.onerror = () => { entry.failed = true; };
   img.src = `/api/analysis/labels?csv=${enc(csv)}&t=${t}`;
@@ -1610,7 +1633,11 @@ document.addEventListener('click', e => {
   if (!b) return;
   const tag = state.mode === 'single' ? ((state.samples[0] || {}).name || 'analysis') : `stage${state.stage}`;
   const kind = b.dataset.dl;
-  if (kind === 'heatmap') downloadCanvas($('heat'), `${tag}_heatmap_active_pooled`);
+  if (kind === 'heatmap') {         // without the frame around the cell shown up close
+    const keep = cz; cz = null; drawHeatmap(analysed());
+    downloadCanvas($('heat'), `${tag}_heatmap_active_pooled`);
+    cz = keep; drawHeatmap(analysed());
+  }
   else if (kind === 'levels') downloadCanvas($('levelComp'), `${tag}_level_composition`);
   else if (kind === 'onset') downloadCanvas($('onsetPlot'), `${tag}_${state.onset_mode === 'onset' ? 'onset' : 'active_over_time'}`);
   else if (kind === 'onsetCsv') downloadCsv(onsetRows(analysed()), `${tag}_active_over_time`);
@@ -1824,6 +1851,7 @@ function drawHeatmap(cells) {
   const c = state.cluster, canvas = $('heat'), g = canvas.getContext('2d');
   const rows = cells.filter(x => x.level > 0)
     .sort((a, b) => b.level - a.level || a.si - b.si || b.desc.rate - a.desc.rate);
+  heatLayout = null;
   if (!rows.length) { canvas.width = 600; canvas.height = 30; g.fillStyle = '#888'; g.font = '13px system-ui';
                       g.fillText('No cell above silent with these settings.', 8, 20); return; }
   const width = Math.max(...rows.map(x => x.trace.length));
@@ -1864,7 +1892,188 @@ function drawHeatmap(cells) {
   for (let j = 0; j < width; j += Math.max(1, Math.round(width / 10)))
     g.fillText(String(j), strip + 4 + j * colW, H + 16);
   g.fillText('frames from the window start', strip + 4, H + 33);
+  heatLayout = {rows, strip, colW, rowH};
+  // the cell shown up close, framed
+  const sel = cz ? rows.findIndex(x => x.si === cz.si && x.cell.cell === cz.name) : -1;
+  if (sel >= 0) { g.strokeStyle = '#fff'; g.lineWidth = 1.5; g.strokeRect(1, sel * rowH - 1.5, strip + 3 + width * colW, rowH + 3); }
 }
+// a click on a row: that cell up close, on the frame of the column clicked
+let heatLayout = null;
+$('heat').onclick = e => {
+  const h = heatLayout;
+  if (!h) return;
+  const [px, py] = clickPoint($('heat'), e), r = Math.floor(py / h.rowH);
+  if (r >= 0 && r < h.rows.length) openCell(h.rows[r], Math.floor((px - h.strip - 4) / h.colW));
+};
+
+// ── one cell up close, picked on the heatmap: the cell channel and the MS2 channel with its
+// outline, on any frame of its window, and its trace ──
+let cz = null;
+const CZ_COLOR = [255, 64, 200, 255];
+const cellTracks = {};                 // csv|cell|t0|t1 -> [{t, label, x, y}], null while loading, or {error}
+function trackOf() {
+  const s = cz.s, t0 = cz.tp[0], t1 = cz.tp[cz.tp.length - 1], k = `${s.csv}|${cz.name}|${t0}|${t1}`;
+  if (!(k in cellTracks)) {
+    cellTracks[k] = null;
+    api(`/api/analysis/cell?csv=${enc(s.csv)}&cell=${enc(cz.name)}&t0=${t0}&t1=${t1}`)
+      .then(d => { cellTracks[k] = d; centreCell(); drawCellZoom(); })
+      .catch(e => { cellTracks[k] = {error: e.message}; drawCellZoom(); });
+  }
+  return cellTracks[k];
+}
+// the cell on the frame shown: {t, label, x, y}, label null where it is not tracked; null until known
+function cellAt() {
+  const tr = trackOf();
+  return tr && !tr.error ? tr.find(p => p.t === cz.tp[cz.j]) || null : null;
+}
+function openCell(x, j) {
+  const s = state.samples[x.si], d = data[keyOf(s)];
+  if (!d || d.status !== 'ok') return;
+  cz = {s, key: keyOf(s), si: x.si, name: x.cell.cell, trace: x.trace, level: x.level, rate: x.desc.rate,
+        tp: d.timepoints, j: Math.max(0, Math.min(j, x.trace.length - 1)), fit: true};
+  const tr = trackOf();
+  if (tr && tr.error) { delete cellTracks[`${s.csv}|${cz.name}|${cz.tp[0]}|${cz.tp[cz.tp.length - 1]}`]; trackOf(); }
+  $('cellZoom').hidden = false;
+  $('czT').max = cz.trace.length - 1; $('czT').value = cz.j;
+  if (ms2Scales[s.csv] && ms2Scales[s.csv].error) delete ms2Scales[s.csv];       // tried again
+  ms2ScaleOf(s.csv); czSlider();
+  zooms.cz = {z: Math.max(1, Math.min(16, C / (96 * view(s, '').k))), x: 0, y: 0};   // ~96 image pixels, until fitted
+  centreCell();
+  drawCellZoom();
+  drawHeatmap(analysed());
+  $('cellZoom').scrollIntoView({block: 'nearest', behavior: 'smooth'});
+}
+function closeCell() {
+  cz = null; $('cellZoom').hidden = true; drawHeatmap(analysed());
+}
+// the zoom kept, moved so the cell sits in the middle; left where it was on a frame it is not tracked on.
+// On opening, the zoom is fitted once its outline is known: the cell about a third of the box.
+function centreCell() {
+  const p = cz && cellAt();
+  if (!p || p.label === null) return;
+  const v1 = view(cz.s, ''), labels = labelImage(cz.s.csv, p.t);
+  let z = zoomOf('cz').z;
+  if (cz.fit && labels.ready) {
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (const i of labels.idx) if (labels.lab[i] === p.label) {
+      const x = i % labels.W, y = (i - x) / labels.W;
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+    }
+    if (x1 >= x0) z = Math.max(1, Math.min(16, C / 3 / (Math.max(x1 - x0, y1 - y0, 4) * v1.k)));
+    cz.fit = false;
+  }
+  const [bx, by] = toCanvas(v1, p.x, p.y);
+  zooms.cz = {z, x: C / 2 - z * bx, y: C / 2 - z * by};
+}
+function setCellFrame(j) {
+  if (!cz) return;
+  cz.j = Math.max(0, Math.min(j, cz.trace.length - 1));
+  $('czT').value = cz.j;
+  centreCell(); drawCellZoom();
+}
+$('czT').oninput = () => setCellFrame(+$('czT').value);
+$('czPrev').onclick = () => setCellFrame(cz.j - 1);
+$('czNext').onclick = () => setCellFrame(cz.j + 1);
+$('czClose').onclick = closeCell;
+function drawCellZoom() {
+  if (!cz) return;
+  // the sample was removed or its window changed: its cells are others now
+  if (!state.samples.includes(cz.s) || keyOf(cz.s) !== cz.key) { closeCell(); return; }
+  if (cz.fit) centreCell();
+  const s = cz.s, t = cz.tp[cz.j], tr = trackOf(), p = cellAt(), v = cz.trace[cz.j];
+  $('czTitle').innerHTML = `<i style="display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;background:${sampleColor(cz.si)}"></i>` +
+    `${esc(s.name)} · ${esc(s.stage)} · ${esc(cz.name)}`;
+  $('czInfo').textContent = `${LEVEL_NAMES[cz.level]}, rate ${cz.rate.toFixed(2)} · frame ${t} (${cz.j + 1} of ${cz.tp.length}) · ` +
+    (v === null || (p && p.label === null) ? 'not tracked on this frame' : `${v} AU`) +
+    (tr === null ? ' · loading its outline' : tr.error ? ` · no outline: ${tr.error}` : '');
+  const labels = labelImage(s.csv, t), sc = ms2ScaleOf(s.csv);
+  if (sc && !sc.error) $('czMaxVal').textContent = `${czMax[s.csv]} AU`;
+  for (const [id, onMs2] of [['czCell', false], ['czMs2', true]]) {
+    const g = $(id).getContext('2d'), vw = drawFrame(g, s, t, 'cz', onMs2 ? czMs2Image : frameImage);
+    if (onMs2) {
+      const msg = !sc ? 'loading the MS2 scale' : sc.error ? `no MS2 image: ${sc.error}` : '';
+      if (msg) {
+        g.fillStyle = '#000'; g.fillRect(0, 0, C, C);
+        g.fillStyle = '#aaa'; g.font = '14px sans-serif'; g.textAlign = 'center';
+        g.fillText(msg, C / 2, C / 2); g.textAlign = 'start';
+      } else rescaleMs2(g, sc.max, czMax[s.csv]);
+    }
+    if (p && p.label !== null && labels.ready) drawOutlines(g, s, vw, labels, new Map([[p.label, CZ_COLOR]]), null);
+  }
+  drawCellTrace();
+}
+// The MS2 close-up on one fixed scale per recording: the server sends 0..max (4 x the typical spot)
+// as 0..255, drawn at 0.8 opacity over black; here it is stretched so czMax is white.
+const ms2Scales = {}, czMax = {};      // csv -> {spot, max}, null while loading, or {error}; csv -> AU shown white
+function ms2ScaleOf(csv) {
+  if (!(csv in ms2Scales)) {
+    ms2Scales[csv] = null;
+    api('/api/analysis/ms2scale?csv=' + enc(csv))
+      .then(d => { ms2Scales[csv] = d; if (!(csv in czMax)) czMax[csv] = d.spot; czSlider(); drawCellZoom(); })
+      .catch(e => { ms2Scales[csv] = {error: e.message}; drawCellZoom(); });
+  }
+  return ms2Scales[csv];
+}
+function czSlider() {
+  const sc = cz && ms2Scales[cz.s.csv];
+  if (!sc || sc.error) return;
+  $('czMax').max = sc.max; $('czMax').value = czMax[cz.s.csv];
+}
+$('czMax').oninput = () => { if (cz) { czMax[cz.s.csv] = +$('czMax').value; drawCellZoom(); } };
+function czMs2Image(csv, t) {
+  const sc = ms2Scales[csv], k = `ms2fix|${csv}|${t}`;
+  if (!sc || sc.error) return new Image();
+  if (!frames[k]) {
+    frames[k] = new Image();
+    frames[k].onload = () => drawCellZoom();
+    frames[k].src = `/api/analysis/ms2frame?csv=${enc(csv)}&t=${t}&size=0&lo=0&hi=${sc.max}`;
+  }
+  return frames[k];
+}
+function rescaleMs2(g, max, white) {
+  const lut = new Uint8ClampedArray(256);
+  for (let i = 0; i < 256; i++) lut[i] = i / 0.8 / 255 * max / white * 255;
+  const im = g.getImageData(0, 0, C, C), p = im.data;
+  for (let i = 0; i < p.length; i += 4) { p[i] = lut[p[i]]; p[i + 1] = lut[p[i + 1]]; p[i + 2] = lut[p[i + 2]]; }
+  g.putImageData(im, 0, 0);
+}
+// the cell's signal over its window: the floor dashed, untracked frames grey, the frame shown white
+const CZ_PAD = {l: 46, r: 10, t: 10, b: 30};
+function drawCellTrace() {
+  const cv = $('czTrace'), g = cv.getContext('2d');
+  const W = cv.width = Math.max(300, Math.round(cv.getBoundingClientRect().width)), H = cv.height = 170;
+  const P = CZ_PAD, n = cz.trace.length, floor = state.cluster.floor;
+  const vmax = Math.max(floor * 1.2, 1, ...cz.trace.filter(x => x !== null));
+  const X = j => P.l + (n > 1 ? j / (n - 1) : 0.5) * (W - P.l - P.r), Y = a => P.t + (1 - a / vmax) * (H - P.t - P.b);
+  g.fillStyle = '#0c0c0c'; g.fillRect(0, 0, W, H);
+  g.fillStyle = '#2a2a2a';
+  cz.trace.forEach((a, j) => { if (a === null) g.fillRect(X(j - 0.5), P.t, X(j + 0.5) - X(j - 0.5), H - P.t - P.b); });
+  g.strokeStyle = '#444'; g.lineWidth = 1; g.strokeRect(P.l, P.t, W - P.l - P.r, H - P.t - P.b);
+  g.setLineDash([5, 4]); g.strokeStyle = '#e53935';
+  g.beginPath(); g.moveTo(P.l, Y(floor)); g.lineTo(W - P.r, Y(floor)); g.stroke(); g.setLineDash([]);
+  g.strokeStyle = '#6cf'; g.lineWidth = 1.5; g.beginPath();
+  let on = false;
+  cz.trace.forEach((a, j) => {
+    if (a === null) { on = false; return; }
+    on ? g.lineTo(X(j), Y(a)) : g.moveTo(X(j), Y(a)); on = true;
+  });
+  g.stroke();
+  cz.trace.forEach((a, j) => { if (a !== null) { g.fillStyle = '#6cf'; g.fillRect(X(j) - 1.5, Y(a) - 1.5, 3, 3); } });
+  g.strokeStyle = '#fff'; g.lineWidth = 1.5;
+  g.beginPath(); g.moveTo(X(cz.j), P.t); g.lineTo(X(cz.j), H - P.b); g.stroke();
+  g.fillStyle = '#888'; g.font = '11px system-ui'; g.textAlign = 'right'; g.textBaseline = 'middle';
+  g.fillText(String(Math.round(vmax)), P.l - 4, Y(vmax)); g.fillText('0', P.l - 4, Y(0));
+  if (Y(0) - Y(floor) >= 12 && Y(floor) - Y(vmax) >= 12) { g.fillStyle = '#e53935'; g.fillText(String(floor), P.l - 4, Y(floor)); }
+  g.textAlign = 'center'; g.textBaseline = 'alphabetic'; g.fillStyle = '#888';
+  for (let j = 0; j < n; j += Math.max(1, Math.round(n / 10))) g.fillText(String(cz.tp[j]), X(j), H - P.b + 14);
+  g.fillText('frame · signal in AU', (P.l + W - P.r) / 2, H - 3);
+  g.textAlign = 'start';
+}
+$('czTrace').onclick = e => {
+  if (!cz) return;
+  const [px] = clickPoint($('czTrace'), e), n = cz.trace.length;
+  setCellFrame(Math.round((px - CZ_PAD.l) / Math.max(1, $('czTrace').width - CZ_PAD.l - CZ_PAD.r) * (n - 1)));
+};
 
 (async () => {
   try {
