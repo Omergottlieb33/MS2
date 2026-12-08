@@ -228,7 +228,7 @@
       <div class="row"><b id="czTitle"></b><span class="hint" id="czInfo"></span><button id="czClose">close</button></div>
       <div class="czImgs">
         <div><div class="hint">cell channel, summed over z</div><canvas id="czCell" data-z="cz" width="512" height="512"></canvas></div>
-        <div><div class="hint">MS2 channel, background subtracted, brightest through z; 0 black, MS2 max white</div><canvas id="czMs2" data-z="cz" width="512" height="512"></canvas></div>
+        <div><div class="hint">MS2 channel, background subtracted, <span id="czProj">projected over z as measured</span>; 0 black, MS2 max white</div><canvas id="czMs2" data-z="cz" width="512" height="512"></canvas></div>
       </div>
       <div class="row"><button id="czPrev">◀</button><input type="range" id="czT" min="0" max="0" step="1"><button id="czNext">▶</button>
         <label title="the MS2 value shown white, the same on every frame">MS2 max <b id="czMaxVal"></b>
@@ -2018,6 +2018,7 @@ function czSlider() {
   const sc = cz && ms2Scales[cz.s.csv];
   if (!sc || sc.error) return;
   $('czMax').max = sc.max; $('czMax').value = czMax[cz.s.csv];
+  $('czProj').textContent = sc.projection === 'max' ? 'brightest through z, as measured' : 'summed over z, as measured';
 }
 $('czMax').oninput = () => { if (cz) { czMax[cz.s.csv] = +$('czMax').value; drawCellZoom(); } };
 function czMs2Image(csv, t) {
@@ -2026,7 +2027,7 @@ function czMs2Image(csv, t) {
   if (!frames[k]) {
     frames[k] = new Image();
     frames[k].onload = () => drawCellZoom();
-    frames[k].src = `/api/analysis/ms2frame?csv=${enc(csv)}&t=${t}&size=0&lo=0&hi=${sc.max}`;
+    frames[k].src = `/api/analysis/ms2frame?csv=${enc(csv)}&t=${t}&size=0&lo=0&hi=${sc.max}&proj=run`;
   }
   return frames[k];
 }

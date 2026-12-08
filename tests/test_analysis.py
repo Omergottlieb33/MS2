@@ -354,9 +354,10 @@ def test_emitters_per_frame():
 
 
 def test_ms2_scale_from_the_accepted_spots():
-    """The zoom-in's fixed MS2 scale: the median of the brightest pixel (through z, 3 x 3) at each
-    accepted emitter; with none, the middle frame's 99.99th percentile."""
-    from ms2.app.analysis import ms2_scale
+    """The zoom-in's fixed MS2 scale: the median of the brightest pixel (3 x 3, on the projection
+    over z the run measured on) at each accepted emitter; with none, the middle frame's 99.99th
+    percentile."""
+    from ms2.app.analysis import ms2_projection_of, ms2_scale
     with tempfile.TemporaryDirectory() as root:
         rec = pipeline_result(root)
         g = os.path.join(rec, 'gene_expression')
@@ -367,13 +368,23 @@ def test_ms2_scale_from_the_accepted_spots():
         path = os.path.join(rec, 'preprocess', 'C1-rec-a_bg_removed.tif')
         tifffile.imwrite(path, stack)
         csv = os.path.join(g, RESULTS_NAME)
-        assert ms2_scale(csv, path) == {'spot': 1.0, 'max': 4.0}       # no emitters: the percentile, at least 1
+        assert ms2_projection_of(csv) == 'sum'                          # no manifest, no max table: the default
+        assert ms2_scale(csv, path) == {'spot': 3.0, 'max': 12.0, 'projection': 'sum'}   # no emitters: the percentile
         with open(os.path.join(g, 'cell_3_data_global_peaks_final.csv'), 'w') as f:
             f.write('timepoint,x,y,intensity,ellipse_sum,noise\n1,9,4,30.0,31.04,1.5\n4,11,5,50.0,52.0,1.5\n')
         with open(os.path.join(g, 'cell_7_data_global_peaks_final.csv'), 'w') as f:
             f.write('timepoint,x,y,intensity,ellipse_sum,noise\n1,2,9,20.0,21.0,1.5\n')
-        assert ms2_scale(csv, path) == {'spot': 30.0, 'max': 120.0}
-    passed('the MS2 zoom-in scale is the typical accepted spot, the same on every frame')
+        # summed over z: each spot plus the two other slices' 1
+        assert ms2_scale(csv, path) == {'spot': 32.0, 'max': 128.0, 'projection': 'sum'}
+        open(os.path.join(g, 'peak_to_cell_matching_max_prominence_25.0.csv'), 'w').close()
+        assert ms2_projection_of(csv) == 'max'                          # the run's matching table says max
+        with open(os.path.join(rec, 'run_manifest.json'), 'w') as f:
+            json.dump({'steps_done': ['gene_expression'], 'params': {'ms2_projection': 'sum'}}, f)
+        assert ms2_projection_of(csv) == 'sum'                          # the manifest comes first
+        with open(os.path.join(rec, 'run_manifest.json'), 'w') as f:
+            json.dump({'steps_done': ['gene_expression'], 'params': {'ms2_projection': 'max'}}, f)
+        assert ms2_scale(csv, path) == {'spot': 30.0, 'max': 120.0, 'projection': 'max'}
+    passed('the MS2 zoom-in scale is the typical accepted spot on the run projection, the same on every frame')
 
 
 def test_ms2_stack_found_in_both_layouts():

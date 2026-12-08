@@ -625,7 +625,9 @@ class Handler(viewer.Handler):
                 t = int(q['t'])
                 if not 0 <= t < len(stack):
                     raise ValueError(f'frame {t} is outside 0..{len(stack) - 1}')
-                frame = stack[t] if stack.ndim == 3 else stack[t].max(axis=0)
+                # proj=run (the cell zoom-in): projected over z as the gene expression run measured it
+                how = analysis.ms2_projection_of(q['csv']) if q.get('proj') == 'run' else 'max'
+                frame = analysis.project_ms2(stack, t, how)
                 # lo and hi: a fixed range, the same on every frame (the cell zoom-in's)
                 fixed = (float(q['lo']), float(q['hi'])) if q.get('hi') else None
                 self._send(frame_png(np.asarray(frame, dtype=float), int(q.get('size', 512)) or None, (50, 99.9), fixed),

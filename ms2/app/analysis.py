@@ -310,14 +310,39 @@ def joined_roi(segments):
     return roi
 
 
+def ms2_projection_of(csv_path):
+    """How the gene expression run behind a matrix projected the MS2 stack over z, 'sum' or 'max':
+    the pipeline's run_manifest.json (--ms2-projection), else the name of the peak matching table
+    beside the matrix (peak_to_cell_matching_max_... on max), else the default, 'sum'."""
+    folder = os.path.dirname(os.path.abspath(csv_path))
+    manifest = os.path.join(os.path.dirname(folder), 'run_manifest.json')
+    if os.path.exists(manifest):
+        with open(manifest) as f:
+            how = json.load(f).get('params', {}).get('ms2_projection')
+        if how in ('sum', 'max'):
+            return how
+    if glob.glob(os.path.join(glob.escape(folder), 'peak_to_cell_matching_max_*.csv')):
+        return 'max'
+    return 'sum'
+
+
+def project_ms2(stack, t, how):
+    """Frame t of a (T, Z, Y, X) MS2 stack projected over z, 'sum' or 'max'; a (T, Y, X) stack as is."""
+    if stack.ndim == 3:
+        return np.asarray(stack[t], dtype=float)
+    return np.asarray(stack[t], dtype=float).sum(axis=0) if how == 'sum' else np.asarray(stack[t].max(axis=0), dtype=float)
+
+
 def ms2_scale(csv_path, ms2_path, n_frames=10):
-    """A fixed display scale for one recording's MS2 stack (brightest through z), the same on every
-    frame so frames can be compared: {'spot': the median brightness at its accepted emitters
-    (3 x 3 around each, on the n_frames frames with the most), 'max': 4 x spot, the top of the
-    range the server sends}.  No emitters: the spot is the 99.99th percentile of the middle frame."""
+    """A fixed display scale for one recording's MS2 stack, projected over z as its gene expression
+    run did (ms2_projection_of), the same on every frame so frames can be compared: {'spot': the
+    median brightness at its accepted emitters (3 x 3 around each, on the n_frames frames with the
+    most), 'max': 4 x spot, the top of the range the server sends, 'projection': 'sum' or 'max'}.
+    No emitters: the spot is the 99.99th percentile of the middle frame."""
     import tifffile
     stack = tifffile.memmap(ms2_path)
-    project = lambda t: stack[t] if stack.ndim == 3 else stack[t].max(axis=0)
+    how = ms2_projection_of(csv_path)
+    project = lambda t: project_ms2(stack, t, how)
     found = {t: e for t, e in emitters(csv_path).items() if 0 <= t < len(stack)}
     values = []
     for t in sorted(found, key=lambda t: -len(found[t]))[:n_frames]:
@@ -330,7 +355,7 @@ def ms2_scale(csv_path, ms2_path, n_frames=10):
     spot = float(np.median(values)) if values else \
         float(np.percentile(np.asarray(project(len(stack) // 2), dtype=float), 99.99))
     spot = max(spot, 1.0)
-    return {'spot': round(spot, 1), 'max': round(4 * spot, 1)}
+    return {'spot': round(spot, 1), 'max': round(4 * spot, 1), 'projection': how}
 
 
 def emitters(csv_path):
