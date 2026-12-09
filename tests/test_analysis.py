@@ -426,7 +426,7 @@ def test_save_load_and_export():
         a = {'mode': 'single', 'stage': '12', 'samples': [stage('12', 0, 4, both), stage('13', 5, 9, whole)],
              'filters': {'presence': 0.9, 'vol_cv': None},
              'cluster': {'floor': 20, 'noise_peak': 10, 'cuts': [5.0, 20.0], 'auto': False},
-             'box_from': 'cells', 'hist': {'mode': 'grid', 'size': 2}}
+             'hist': {'mode': 'grid', 'size': 2}}
         for bad in ('', '../x', 'a/b'):
             try:
                 save_analysis(root, bad, a)
@@ -453,7 +453,7 @@ def test_save_load_and_export():
         expect = 2 + (active['rate'] >= 5).astype(int) + (active['rate'] >= 20).astype(int)
         assert (active['level'] == expect).all()
         with open(os.path.join(folder, 'segment_activity', 'params.json')) as f:
-            assert json.load(f)['box_from'] == 'cells'
+            assert json.load(f)['bins'] == 2
         # the results zip: settings, outlines (drawn and as a file), figures and tables
         import io
         import zipfile

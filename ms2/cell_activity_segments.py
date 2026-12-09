@@ -15,7 +15,7 @@ The Analysis page draws a segment as the ROI is drawn, on the window's first, mi
 frame: "2": {"first": [[x, y], ...], "mid": [...], "last": [...]}, any of them null.  A cell is
 in it when it lies inside any outline on that outline's frame (cells.csv x_start, y_start, x_mid,
 y_mid, x_end, y_end); a single outline is tested on the cell's average position.  Either way the
-box is cut around all of a segment's outline points.
+box is cut around all of a segment's outline points and the cells inside it.
 
 A recording's own segments, marked on the ROI page when the run is set up, sit beside its
 ROI in a segments.json holding one such entry, {t, orientation, segments}.  A comparison
@@ -25,10 +25,13 @@ Segment activity -- the same segment set side by side across the embryos of a st
 
     python -m ms2.cell_activity_segments <comparison folder> --bins 8 --time-bins 4 [--segments 2 3]
 
-Each segment's outline is turned to the aligned view and boxed upright; the box maps onto a
-common grid, centre (0, 0), right-upper corner (1, 1), right-lower (1, -1), left-upper (-1, 1),
-left-lower (-1, -1).  A cell is a point at its average position over the window (cells.csv x,
-y), so a grid bin holds the same cells for the whole window: they move a few percent of a
+Each segment's outline is turned to the aligned view and boxed, with its cells, by the
+smallest rectangle around them, tilted up to 45 degrees from upright to fit the segment (see
+segment_frame).  A segment outlined on several frames is boxed only when each frame's outline
+alone gives a box of about the same tilt and size (see box_mismatch); otherwise it is left out,
+with a warning, and listed in params.json under not_boxed.  The box maps onto a common grid,
+centre (0, 0), right-upper corner (1, 1), right-lower (1, -1), left-upper (-1, 1), left-lower
+(-1, -1).  A cell is a point at its average position over the window (cells.csv x, y), so a grid bin holds the same cells for the whole window: they move a few percent of a
 segment over it.  A bin's value at a frame is the share of its cells tracked there whose signal
 is above the noise floor -- empty bins are NaN -- so embryos of different cell densities
 compare.  Frames line up by position in the stage window (0..1), as timecourse.png does, and
@@ -155,15 +158,46 @@ def save_segments(out_dir, segments, recordings):
 ACTIVITY_DIR = 'segment_activity'
 
 
-def segment_frame(polygon, orientation):
-    """The upright box of a polygon in the aligned view: (matrix, centre, half-sizes).  The
-    matrix turns image (x, y) as the comparison aligns the recording (see alignment_matrix),
-    about the origin -- any fixed point does, the box is found in the same coordinates."""
+def hull_angles(points):
+    """The directions of the convex hull's edges, each folded to [-45, 45) degrees (radians):
+    the smallest box around the points has a side along one of them."""
+    pts = sorted(set(map(tuple, np.round(points, 9))))
+    if len(pts) < 3:
+        return np.zeros(1)
+
+    def chain(seq):
+        out = []
+        for p in seq:
+            while len(out) >= 2 and ((out[-1][0] - out[-2][0]) * (p[1] - out[-2][1]) -
+                                     (out[-1][1] - out[-2][1]) * (p[0] - out[-2][0])) <= 0:
+                out.pop()
+            out.append(p)
+        return out[:-1]
+    hull = np.array(chain(pts) + chain(pts[::-1]))
+    d = np.roll(hull, -1, axis=0) - hull
+    return (np.arctan2(d[:, 1], d[:, 0]) + np.pi / 4) % (np.pi / 2) - np.pi / 4
+
+
+def segment_frame(points, orientation):
+    """The box a segment's grid is cut from: (matrix, centre, half-sizes).  The matrix turns
+    image (x, y) as the comparison aligns the recording (see alignment_matrix), then turns the
+    aligned view by the box's tilt, so the box is upright in what it returns; centre and
+    half-sizes are in those coordinates.  The box is the smallest-area rectangle around the
+    points, tilted at most 45 degrees either way from the aligned view: u stays the side nearest
+    the aligned horizontal and v the one nearest the vertical in every recording.  An
+    upright box is kept unless a tilted one is smaller."""
     from ms2.cell_activity_compare import alignment_matrix
     m = alignment_matrix(**orientation)
-    aligned = np.asarray(polygon, dtype=float) @ m.T
-    lo, hi = aligned.min(axis=0), aligned.max(axis=0)
-    return m, (lo + hi) / 2, (hi - lo) / 2
+    aligned = np.asarray(points, dtype=float) @ m.T
+    best = None
+    for a in np.concatenate([[0.0], hull_angles(aligned)]):
+        turn = np.array([[np.cos(a), np.sin(a)], [-np.sin(a), np.cos(a)]])
+        q = aligned @ turn.T
+        lo, hi = q.min(axis=0), q.max(axis=0)
+        area = np.prod(hi - lo)
+        if best is None or area < best[0] * (1 - 1e-9):
+            best = (area, turn @ m, (lo + hi) / 2, (hi - lo) / 2)
+    return best[1:]
 
 
 def normalise(xy, frame):
@@ -242,22 +276,57 @@ def equal_count_bins(uv, target):
     return ids, np.array(rects, dtype=float)
 
 
-def box_frame(polygon, xy_inside, orientation, box_from='outline'):
-    """The frame a segment's grid is cut from: the upright box around its outline, or with
-    box_from='cells' around the cells inside it (around the outline under 2 cells) -- tight
-    when the outline takes in more than the analysed cells."""
-    if box_from == 'cells' and len(xy_inside) >= 2:
-        m, centre, half = segment_frame(xy_inside, orientation)
-        return m, centre, np.maximum(half, 1e-9)
-    return segment_frame(polygon, orientation)
+# A segment outlined on several frames is boxed only when each frame's outline boxes alike: the
+# boxes turn at most this much between frames, and neither side grows or shrinks by more than
+# this ratio.  Otherwise the outlines disagree about the segment and no grid is cut from it.
+MAX_TILT_CHANGE = 15       # degrees
+MAX_SIZE_RATIO = 1.5
+
+
+def box_mismatch(outline, orientation):
+    """Why a segment's start, middle and end outlines box too differently to cut one grid from
+    (each frame's outline boxed alone, see segment_frame), or None when they agree or there is
+    one outline only."""
+    if not isinstance(outline, dict):
+        return None
+    from ms2.cell_activity_compare import alignment_matrix
+    a = alignment_matrix(**orientation)
+    tilts, sizes = [], []
+    for w in FRAMES:
+        if outline.get(w):
+            m, _, half = segment_frame(outline[w], orientation)
+            turn = m @ a.T                       # aligned view -> box
+            tilts.append(np.degrees(np.arctan2(turn[0, 1], turn[0, 0])))
+            sizes.append(2 * half)
+    if len(tilts) < 2:
+        return None
+    why = []
+    if max(tilts) - min(tilts) > MAX_TILT_CHANGE:
+        why.append(f'its box turns {max(tilts) - min(tilts):.0f} degrees between frames '
+                   f'(at most {MAX_TILT_CHANGE})')
+    sizes = np.array(sizes)
+    for k, side in enumerate(('width (u)', 'height (v)')):
+        ratio = sizes[:, k].max() / max(sizes[:, k].min(), 1e-9)
+        if ratio > MAX_SIZE_RATIO:
+            why.append(f'its {side} changes {ratio:.1f}-fold between frames (at most {MAX_SIZE_RATIO})')
+    return '; '.join(why) or None
+
+
+def box_frame(polygon, xy_inside, orientation):
+    """The frame a segment's grid is cut from: the turned box around all of it, its outline
+    points and the cells inside (see segment_frame).  A cell can sit just outside the outline
+    on the frame its position is averaged over, so the box takes in both."""
+    pts = np.vstack([np.asarray(polygon, dtype=float).reshape(-1, 2),
+                     np.asarray(xy_inside, dtype=float).reshape(-1, 2)])
+    m, centre, half = segment_frame(pts, orientation)
+    return m, centre, np.maximum(half, 1e-9)
 
 
 def segment_activity(name, rec, entry, rec_cells, bins, time_bins, labels=None,
-                     cells_per_bin=None, box_from='outline', with_members=False):
+                     cells_per_bin=None, with_members=False):
     """The per-frame, per-bin table of one recording's segments (see the module docstring).
     rec_cells is this recording's rows of cells.csv: the comparison's own cells and their
-    window-average positions.  cells_per_bin switches the bins×bins grid for equal-count bins;
-    box_from='cells' cuts the grid from the cells inside each outline (see box_frame).
+    window-average positions.  cells_per_bin switches the bins×bins grid for equal-count bins.
     with_members also returns one row per cell: its bin, its total signal above the floor over
     the window (what the intensity maps average) and its level, from rec_cells."""
     from ms2.cell_activity import NOISE_FLOOR, load_window
@@ -273,9 +342,13 @@ def segment_activity(name, rec, entry, rec_cells, bins, time_bins, labels=None,
     for label, polygon in entry['segments'].items():
         if labels and label not in labels:
             continue
+        why = box_mismatch(polygon, entry['orientation'])
+        if why:
+            warnings.warn(f'{name}: segment {label} is not boxed: {why}')
+            continue
         hit = segment_hit(polygon, rec_cells)
         cells = rec_cells['cell'].to_numpy()[hit]
-        uv = normalise(xy[hit], box_frame(outline_points(polygon), xy[hit], entry['orientation'], box_from))
+        uv = normalise(xy[hit], box_frame(outline_points(polygon), xy[hit], entry['orientation']))
         ids, rects = (equal_count_bins(uv, cells_per_bin) if cells_per_bin
                       else grid_bins(uv, bins))
         idx = np.array([row_of[c] for c in cells], dtype=int)
@@ -462,36 +535,43 @@ def plot_cells_per_bin(counts, label, names, layout, path_stem):
     save_figure(fig, path_stem, eps=False)
 
 
-def plot_segment_boxes(entries, cells, labels, path_stem, box_from='outline'):
-    """Every recording in its aligned view: all its cells, each segment's outline, the box the
-    grid is cut from, and the box's (u, v) corners -- to check the normalisation by eye."""
+def plot_segment_boxes(entries, cells, labels, path_stem):
+    """Every recording in its aligned view: all its cells, each segment's outline, the turned
+    box the grid is cut from, and the box's (u, v) corners -- to check the normalisation by eye."""
     from ms2.cell_activity import save_figure
     from ms2.cell_activity_compare import alignment_matrix
     fig, axes = plt.subplots(1, len(entries), figsize=(4 * len(entries), 4.2), squeeze=False)
     for ax, (name, entry) in zip(axes[0], entries.items()):
         c = cells[cells['recording'] == name]
         xy = c[['x', 'y']].to_numpy()
-        ax.scatter(*(xy @ alignment_matrix(**entry['orientation']).T).T, s=3, color='#d3d1cb',
-                   zorder=1)
+        a = alignment_matrix(**entry['orientation'])
+        ax.scatter(*(xy @ a.T).T, s=3, color='#d3d1cb', zorder=1)
         for label, polygon in entry['segments'].items():
             if labels and label not in labels:
                 continue
             hit = segment_hit(polygon, c)
-            m, centre, half = box_frame(outline_points(polygon), xy[hit], entry['orientation'], box_from)
-            ax.scatter(*(xy[hit] @ m.T).T, s=6, color='#2a78d6', zorder=2)
+            ax.scatter(*(xy[hit] @ a.T).T, s=6, color='#2a78d6', zorder=2)
             # the start-frame outline solid, the middle one dotted, the end one dashed
             drawn = ([(polygon, '-')] if not isinstance(polygon, dict) else
                      [(polygon[w], ls) for w, ls in (('first', '-'), ('mid', ':'), ('last', '--'))
                       if polygon.get(w)])
             for outline, ls in drawn:
-                p = np.vstack([outline, outline[:1]]) @ m.T
+                p = np.vstack([outline, outline[:1]]) @ a.T
                 ax.plot(p[:, 0], p[:, 1], color='#eb6834', lw=1.2, ls=ls, zorder=3)
-            ax.add_patch(Rectangle(centre - half, *(2 * half), fill=False, ls='--', lw=1,
-                                   color='#0b0b0b', zorder=4))
-            ax.text(*centre, label, ha='center', va='center', fontsize=11, weight='bold', zorder=5)
+            if box_mismatch(polygon, entry['orientation']):
+                ax.text(*(np.asarray(outline_points(polygon), dtype=float) @ a.T).mean(axis=0),
+                        f'{label}\nnot boxed', ha='center', va='center', fontsize=8, weight='bold',
+                        color='#c0392b', zorder=5)
+                continue
+            m, centre, half = box_frame(outline_points(polygon), xy[hit], entry['orientation'])
+            # box coordinates back to the aligned view: m is orthogonal, its inverse its transpose
+            to_view = lambda q: np.asarray(q, dtype=float) @ m @ a.T
+            box = to_view(centre + half * np.array([[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]]))
+            ax.plot(box[:, 0], box[:, 1], ls='--', lw=1, color='#0b0b0b', zorder=4)
+            ax.text(*to_view(centre), label, ha='center', va='center', fontsize=11, weight='bold', zorder=5)
             for su, sv in itertools.product((-1, 1), (-1, 1)):
-                # aligned y points down, so v = +1 is the box's top edge
-                ax.text(centre[0] + su * half[0], centre[1] - sv * half[1], f'({su},{sv})',
+                # box y points down as image y does, so v = +1 is the box's top edge
+                ax.text(*to_view(centre + half * [su, -sv]), f'({su},{sv})',
                         fontsize=5, color='#52514e', ha='center', va='center', zorder=5)
         ax.set_aspect('equal')
         ax.invert_yaxis()
@@ -562,16 +642,12 @@ def plot_member_maps(members, label, names, layout, path_stem):
     return maps
 
 
-def analyse_segments(cmp_dir, bins=8, time_bins=4, labels=None, cells_per_bin=None,
-                     box_from='outline'):
+def analyse_segments(cmp_dir, bins=8, time_bins=4, labels=None, cells_per_bin=None):
     """Everything listed in the module docstring, for the segments of cmp_dir/segments.json
     (labels picks some of them).  cells_per_bin cuts each segment into bins of about that many
-    cells instead of the bins x bins grid; box_from='cells' cuts each grid from the cells inside
-    the outline (see box_frame).  Returns the paths written."""
+    cells instead of the bins x bins grid.  Returns the paths written."""
     if bins < 1 or time_bins < 1 or (cells_per_bin is not None and cells_per_bin < 1):
         raise ValueError('bins, time bins and cells per bin must be 1 or more')
-    if box_from not in ('outline', 'cells'):
-        raise ValueError(f"box_from is 'outline' or 'cells', got {box_from!r}")
     unknown = set(labels or ()) - set(SEGMENT_LABELS)
     if unknown:
         raise ValueError(f'segment {", ".join(sorted(unknown))} is not one of {", ".join(SEGMENT_LABELS)}')
@@ -588,12 +664,17 @@ def analyse_segments(cmp_dir, bins=8, time_bins=4, labels=None, cells_per_bin=No
                for n in recordings if n in segments}
     names = list(entries)
     pairs = [segment_activity(n, recordings[n], entries[n], cells[cells['recording'] == n], bins,
-                              time_bins, labels, cells_per_bin, box_from, with_members=True)
+                              time_bins, labels, cells_per_bin, with_members=True)
              for n in names]
     table = pd.concat([t for t, _ in pairs], ignore_index=True)
     members = pd.concat([m for _, m in pairs], ignore_index=True)
+    not_boxed = {n: {l: why for l, o in entries[n]['segments'].items()
+                     if (not labels or l in labels) and (why := box_mismatch(o, entries[n]['orientation']))}
+                 for n in names}
+    not_boxed = {n: d for n, d in not_boxed.items() if d}
     if table.empty:
-        raise ValueError(f'segment {", ".join(labels or SEGMENT_LABELS)} is not marked in {cmp_dir}')
+        raise ValueError(f'segment {", ".join(labels or SEGMENT_LABELS)} is not marked in {cmp_dir}'
+                         + (f' or not boxed: {not_boxed}' if not_boxed else ''))
 
     out = os.path.join(cmp_dir, ACTIVITY_DIR)
     os.makedirs(out, exist_ok=True)
@@ -631,12 +712,13 @@ def analyse_segments(cmp_dir, bins=8, time_bins=4, labels=None, cells_per_bin=No
                         os.path.join(out, f'segment_{label}_intensity_correlation.csv'),
                         os.path.join(out, f'segment_{label}_clusters_correlation.csv')]
     stem = os.path.join(out, 'segment_boxes')
-    plot_segment_boxes(entries, cells, labels, stem, box_from)
+    plot_segment_boxes(entries, cells, labels, stem)
     written.append(stem + '.png')
     with open(os.path.join(out, 'params.json'), 'w') as f:
         json.dump({'bins': None if cells_per_bin else bins, 'cells_per_bin': cells_per_bin,
-                   'time_bins': time_bins, 'box_from': box_from,
-                   'segments': sorted(table['segment'].unique())},
+                   'time_bins': time_bins,
+                   'segments': sorted(table['segment'].unique()),
+                   'not_boxed': not_boxed},
                   f, indent=2)
     return written
 
@@ -654,11 +736,9 @@ def main():
                    help='parts the stage window is pooled into (default %(default)s)')
     p.add_argument('--segments', nargs='+', choices=SEGMENT_LABELS,
                    help='only these segments (default: every one marked)')
-    p.add_argument('--box-from', choices=('outline', 'cells'), default='outline',
-                   help="cut each segment's grid from its outline (default) or the cells inside it")
     args = p.parse_args()
     for path in analyse_segments(args.cmp_dir, args.bins, args.time_bins, args.segments,
-                                 args.cells_per_bin, args.box_from):
+                                 args.cells_per_bin):
         print(path)
 
 

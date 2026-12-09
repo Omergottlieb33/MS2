@@ -189,10 +189,11 @@
       segment: every cell passing the filters). Once segments 2–5 are all outlined, a table beside the panel gives
       the cells each will analyse. On the
       segment grid a cell sits at its average position over the window; the dashed box is what the grid is cut
-      from. Nothing is drawn from earlier work unless you load a segment or region file for the sample.</p>
-    <div class="row"><span class="hint">Box each segment</span>
-      <div class="seg" id="boxFrom"><button data-b="cells" class="on">around the analysed cells inside it</button><button data-b="outline">around the outline</button></div>
-      <span class="hint">MS2 emitters</span>
+      from: the smallest rectangle around the segment's outlines and its analysed cells, tilted up to 45° to fit
+      the segment. A segment outlined on several frames is boxed only when each frame's outline alone boxes
+      alike (turning at most 15° and no side changing more than 1.5-fold between frames); otherwise it gets no box
+      and is left out of its histogram. Nothing is drawn from earlier work unless you load a segment or region file for the sample.</p>
+    <div class="row"><span class="hint">MS2 emitters</span>
       <div class="seg" id="emitterShow"><button data-e="off" class="on">hide</button><button data-e="on">show</button></div></div>
     <div class="legend" id="levelLegend"></div>
     <div class="sketches" id="sketches"></div>
@@ -321,7 +322,7 @@ const enc = encodeURIComponent;
 
 // Everything the user decides, saved as analysis.json later; kept in this browser meanwhile.
 let state = {mode: 'compare', stage: '12', samples: [], filters: {presence: 0.9, vol_cv: 0.3},
-             cluster: {floor: 20, noise_peak: 10, cuts: [null, null], auto: true}, box_from: 'cells',
+             cluster: {floor: 20, noise_peak: 10, cuts: [null, null], auto: true},
              hist: {seg: '2', metric: 'firing', cluster: 4, mode: 'grid', size: 4, time: -1}};
 let recordings = [];                 // the browser's list
 const data = {};                     // sample key -> {status, cells, traces, timepoints}
@@ -846,16 +847,55 @@ const roiView = {};     // sample key -> 'first' (start frame), 'mid' (middle fr
 const VIEWS = {first: {name: 'start', at: 'at_start', label: 'label_start'},
                mid: {name: 'middle', at: 'at_mid', label: 'label_mid'},
                last: {name: 'end', at: 'at_end', label: 'label_end'}};
-// The upright box of a segment in the turned view, in canvas pixels: around its analysed cells at
-// their average position (fewer than 2: around its outlines), or around its outlines themselves.
+// The box of a segment in the turned view, in canvas pixels, as segment_frame in
+// ms2/cell_activity_segments.py cuts it: the smallest rectangle around its outlines and its analysed
+// cells at their average position, tilted at most 45° from upright. {c: centre, a: tilt (radians),
+// h: half-sizes along the tilted axes}.
 function segmentBox(v, seg, cells) {
-  let use = [...(seg.first || []), ...(seg.mid || []), ...(seg.last || [])].map(([x, y]) => toCanvas(v, x, y));
-  if (state.box_from === 'cells') {
-    const mine = cells.filter(c => inOutlines(seg, c.cell)).map(c => toCanvas(v, c.cell.x, c.cell.y));
-    if (mine.length >= 2) use = mine;
+  return boxAround([...(seg.first || []), ...(seg.mid || []), ...(seg.last || [])].map(([x, y]) => toCanvas(v, x, y))
+    .concat(cells.filter(c => inOutlines(seg, c.cell)).map(c => toCanvas(v, c.cell.x, c.cell.y))));
+}
+// A segment outlined on several frames is boxed only when each frame's outline alone boxes alike, as
+// box_mismatch in ms2/cell_activity_segments.py: why not, or null
+const MAX_TILT_CHANGE = 15, MAX_SIZE_RATIO = 1.5;
+function boxMismatch(v, seg) {
+  const boxes = ['first', 'mid', 'last'].filter(w => seg[w]).map(w => boxAround(seg[w].map(([x, y]) => toCanvas(v, x, y))));
+  if (boxes.length < 2) return null;
+  const why = [], tilts = boxes.map(b => b.a * 180 / Math.PI), turn = Math.max(...tilts) - Math.min(...tilts);
+  if (turn > MAX_TILT_CHANGE) why.push(`its box turns ${turn.toFixed(0)}° between frames (at most ${MAX_TILT_CHANGE}°)`);
+  [['width (u)', 0], ['height (v)', 1]].forEach(([side, k]) => {
+    const s = boxes.map(b => b.h[k]), ratio = Math.max(...s) / Math.max(Math.min(...s), 1e-9);
+    if (ratio > MAX_SIZE_RATIO) why.push(`its ${side} changes ${ratio.toFixed(1)}-fold between frames (at most ${MAX_SIZE_RATIO})`);
+  });
+  return why.join('; ') || null;
+}
+function boxAround(pts) {
+  // the convex hull (monotone chain); the smallest box has a side along one of its edges
+  const s = pts.slice().sort((p, q) => p[0] - q[0] || p[1] - q[1]);
+  const cross = (o, p, q) => (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]);
+  const chain = seq => { const out = []; for (const p of seq) { while (out.length >= 2 && cross(out[out.length - 2], out[out.length - 1], p) <= 0) out.pop(); out.push(p); } return out.slice(0, -1); };
+  const hull = s.length >= 3 ? [...chain(s), ...chain(s.slice().reverse())] : [];
+  const angles = [0, ...hull.map((p, i) => { const q = hull[(i + 1) % hull.length];
+    const a = Math.atan2(q[1] - p[1], q[0] - p[0]) + Math.PI / 4, P = Math.PI / 2;
+    return ((a % P) + P) % P - Math.PI / 4; })];
+  let best = null;
+  for (const a of angles) {
+    const cs = Math.cos(a), sn = Math.sin(a);
+    const us = pts.map(([x, y]) => x * cs + y * sn), ws = pts.map(([x, y]) => -x * sn + y * cs);
+    const u0 = Math.min(...us), u1 = Math.max(...us), w0 = Math.min(...ws), w1 = Math.max(...ws);
+    const area = (u1 - u0) * (w1 - w0);
+    if (!best || area < best.area * (1 - 1e-9)) {
+      const mu = (u0 + u1) / 2, mw = (w0 + w1) / 2;
+      best = {area, a, c: [mu * cs - mw * sn, mu * sn + mw * cs], h: [(u1 - u0) / 2, (w1 - w0) / 2]};
+    }
   }
-  const xs = use.map(p => p[0]), ys = use.map(p => p[1]);
-  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  return best;
+}
+// canvas (px, py) on a segment box's square: (u, v) with the right-upper corner at (1, 1); up is
+// +1 although canvas y points down
+function onBox(b, px, py) {
+  const dx = px - b.c[0], dy = py - b.c[1], cs = Math.cos(b.a), sn = Math.sin(b.a);
+  return [b.h[0] > 0 ? (dx * cs + dy * sn) / b.h[0] : 0, b.h[1] > 0 ? -(-dx * sn + dy * cs) / b.h[1] : 0];
 }
 // A cell as a thin ring, so the nucleus under it stays visible; it grows with the zoom.
 function ring(g, v, p, color, r, width) {
@@ -1011,8 +1051,11 @@ function drawSketches(cells) {
       for (const l of SEG_LABELS) {
         if (!segs[l]) continue;
         if (segs[l][w]) drawPoly(g, v, segs[l][w], SEG_COLORS[l], true);
-        const [x0, y0, x1, y1] = segmentBox(v, segs[l], mine);
-        g.setLineDash([5, 4]); g.strokeStyle = '#fff'; g.lineWidth = 1; g.strokeRect(x0, y0, x1 - x0, y1 - y0); g.setLineDash([]);
+        if (boxMismatch(v, segs[l])) continue;          // said under the panel
+        const b = segmentBox(v, segs[l], mine);
+        g.save(); g.translate(...b.c); g.rotate(b.a);
+        g.setLineDash([5, 4]); g.strokeStyle = '#fff'; g.lineWidth = 1; g.strokeRect(-b.h[0], -b.h[1], 2 * b.h[0], 2 * b.h[1]);
+        g.restore();
       }
       // the ROI over the segments: one outline joining them
       if (roi[w]) for (const p of polygonsOf(roi[w])) drawPoly(g, v, p, ROI_COLOR, true);
@@ -1037,7 +1080,9 @@ function drawSketches(cells) {
         SEG_LABELS.map(l => `<tr><td><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${SEG_COLORS[l]};margin-right:6px"></i>${l}</td>` +
           `<td>${mine.filter(x => inOutlines(segs[l], x.cell)).length}</td>${emOf(segs[l])}</tr>`).join('') +
         `<tr><td><b>ROI</b></td><td><b>${mine.length}</b></td>${emOf(null).replace(/<td>(.*)<\/td>/, '<td><b>$1</b></td>')}</tr>`;
+    const vs = view(s), unboxed = SEG_LABELS.filter(l => segs[l]).map(l => [l, boxMismatch(vs, segs[l])]).filter(([, why]) => why);
     el.querySelector('.cnt').textContent = (all ? 'cells analysed: they pass the tracking filters and lie in the segment on any of its frames' : '') +
+      unboxed.map(([l, why]) => ` · segment ${l} not boxed, left out of its histogram: ${why}`).join('') +
       (em && emitterFailed[s.csv] ? ` · the MS2 emitters could not be loaded (${emitterFailed[s.csv].msg}); trying again` : '');
   });
   drawHist(cells);
@@ -1096,11 +1141,6 @@ document.querySelectorAll('#emitterShow button').forEach(b => b.onclick = () => 
   document.querySelectorAll('#emitterShow button').forEach(x => x.classList.toggle('on', x === b));
   drawSketches();
 });
-document.querySelectorAll('#boxFrom button').forEach(b => b.onclick = () => {
-  state.box_from = b.dataset.b; persist();
-  document.querySelectorAll('#boxFrom button').forEach(x => x.classList.toggle('on', x === b));
-  drawSketches();
-});
 
 // ── segment histograms, by the rules of ms2/cell_activity_segments.py ──
 // Python's round(): halves to the even neighbour, as the binning there does
@@ -1153,12 +1193,8 @@ function segmentCells(si, label, cells) {
   const s = state.samples[si], seg = (s.segments || {})[label];
   if (!seg) return null;
   const v = view(s), mine = cells.filter(x => x.si === si && inOutlines(seg, x.cell));
-  const [x0, y0, x1, y1] = segmentBox(v, seg, cells.filter(x => x.si === si));
-  return mine.map(x => {
-    const [px, py] = toCanvas(v, x.cell.x, x.cell.y);
-    // up is +1 although canvas y points down
-    return {...x, uv: [x1 > x0 ? 2 * (px - x0) / (x1 - x0) - 1 : 0, y1 > y0 ? -(2 * (py - y0) / (y1 - y0) - 1) : 0]};
-  });
+  const b = segmentBox(v, seg, cells.filter(x => x.si === si));
+  return mine.map(x => ({...x, uv: onBox(b, ...toCanvas(v, x.cell.x, x.cell.y))}));
 }
 // A bin's value: share firing, mean intensity per cell (above the floor), or share in a cluster;
 // over the whole window (j = null) or at window frame j.  NaN for a bin with nothing to measure.
@@ -1220,9 +1256,12 @@ function drawHist(cells) {
     : [{title: null, colour: viridis, legend: {firing: 'share of the bin\'s cells firing',
         intensity: 'mean intensity per cell, AU above the floor' + (timed ? '' : ' summed over the window')}[h.metric]}];
   histMaps = [];
+  const unboxed = [];          // samples whose outlines of this segment box too differently
   rowsSpec.forEach((row, ri) => {
     const mine = [];
     state.samples.forEach((s, si) => {
+      const seg = (s.segments || {})[h.seg], why = seg && boxMismatch(view(s), seg);
+      if (why) { if (ri === 0) unboxed.push(`${s.name} · ${s.stage}: ${why}`); return; }
       const members = segmentCells(si, h.seg, cells);
       if (!members) return;
       const {ids, rects} = h.mode === 'grid' ? gridBins(members.map(x => x.uv), h.size) : equalCountBins(members.map(x => x.uv), h.size);
@@ -1245,12 +1284,14 @@ function drawHist(cells) {
     row.vmax = h.metric === 'intensity' ? Math.max(1e-9, ...mine.flatMap(m => Array.from(m.raster).filter(Number.isFinite))) : 1;
     histMaps.push(...mine);
   });
+  const unboxedNote = unboxed.length ? `<p class="hint bad">Segment ${esc(h.seg)} not boxed, left out: ` +
+    unboxed.map(esc).join(' · ') + '</p>' : '';
   if (!histMaps.length) {
-    $('hMaps').innerHTML = `<div class="empty">Outline segment ${esc(h.seg)} in a sample above to see its histogram.</div>`;
+    $('hMaps').innerHTML = `<div class="empty">Outline segment ${esc(h.seg)} in a sample above to see its histogram.</div>` + unboxedNote;
     $('hCorr').innerHTML = '';
     return;
   }
-  $('hMaps').innerHTML = rowsSpec.map((row, ri) => `<div class="hrow">
+  $('hMaps').innerHTML = unboxedNote + rowsSpec.map((row, ri) => `<div class="hrow">
       <div class="scale">${row.title ? `<b style="color:rgb(${hexRgb(CLUSTER_COLOURS[row.level]).join(',')})">${esc(row.title)}</b>` : ''}
         <span>0</span><canvas width="220" height="12" data-scale="${ri}"></canvas><span>${row.vmax.toFixed(h.metric === 'intensity' ? 0 : 2)}</span>
         <span>${esc(row.legend)} · hatched: no cells</span></div>
@@ -1720,7 +1761,6 @@ $('savedList').onclick = async e => {
     $('stage').value = state.stage;
     $('pres').value = state.filters.presence;
     $('cv').value = Number.isFinite(state.filters.vol_cv) ? state.filters.vol_cv : 1;
-    document.querySelectorAll('#boxFrom button').forEach(x => x.classList.toggle('on', x.dataset.b === (state.box_from || 'cells')));
     document.querySelectorAll('#emitterShow button').forEach(x => x.classList.toggle('on', (x.dataset.e === 'on') === !!state.show_emitters));
     document.querySelectorAll('#onsetMode button').forEach(x => x.classList.toggle('on', x.dataset.m === (state.onset_mode || 'active')));
     fittedFor = null;
@@ -2091,7 +2131,6 @@ $('czTrace').onclick = e => {
   // outlines are never brought back from an earlier session: draw them, or load them from a file
   state.samples.forEach(s => { delete s.roi; delete s.segments; });
   state.hist = {seg: '2', metric: 'firing', cluster: 4, mode: 'grid', size: 4, time: -1, ...(state.hist || {})};
-  document.querySelectorAll('#boxFrom button').forEach(x => x.classList.toggle('on', x.dataset.b === (state.box_from || 'cells')));
   document.querySelectorAll('#emitterShow button').forEach(x => x.classList.toggle('on', (x.dataset.e === 'on') === !!state.show_emitters));
   document.querySelectorAll('#onsetMode button').forEach(x => x.classList.toggle('on', x.dataset.m === (state.onset_mode || 'active')));
   $('pres').value = state.filters.presence;

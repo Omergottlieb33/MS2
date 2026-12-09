@@ -675,8 +675,7 @@ def export(folder):
         h = analysis.get('hist', {})
         by_count = h.get('mode') == 'count'
         analyse_segments(folder, bins=int(h.get('size', 4)) if not by_count else 8, time_bins=4,
-                         cells_per_bin=int(h.get('size', 4)) if by_count else None,
-                         box_from=analysis.get('box_from', 'cells'))
+                         cells_per_bin=int(h.get('size', 4)) if by_count else None)
     print('exported to', folder)
 
 

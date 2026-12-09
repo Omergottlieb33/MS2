@@ -15,7 +15,7 @@ from fixtures import passed, write_recording
 
 from ms2.cell_activity import NOISE_FLOOR
 from ms2.cell_activity_compare import compare_recordings
-from ms2.cell_activity_segments import (Layout, analyse_segments, clean_polygons, outline_points,
+from ms2.cell_activity_segments import (Layout, analyse_segments, box_frame, clean_polygons, outline_points,
                                         plot_segment_gif, equal_count_bins, mean_cells_per_bin,
                                         normalise, segment_activity, segment_frame, segment_hit)
 
@@ -105,7 +105,7 @@ def test_comparison_of_segments():
         assert len(corr) == 1 and np.isclose(corr['r'][0], 1.0), corr
         with open(os.path.join(out, 'params.json')) as f:
             assert json.load(f) == {'bins': 2, 'cells_per_bin': None, 'time_bins': 2,
-                                    'box_from': 'outline', 'segments': ['2']}
+                                    'segments': ['2'], 'not_boxed': {}}
         # bins by cell count: 12 cells at about 4 a bin is 3 bins of 4
         analyse_segments(cmp_dir, time_bins=2, labels=['2'], cells_per_bin=4)
         table = pd.read_csv(os.path.join(out, 'segment_activity.csv'))
@@ -147,9 +147,66 @@ def test_equal_count_bins():
     passed('equal-count bins hold the target, contain their cells and tile the grid')
 
 
-def test_intensity_cluster_maps_and_the_tight_box():
-    """Per cell: its total above the floor and its level, and the maps built from them; with
-    box_from='cells' the grid is cut from the cells inside the outline, not the outline."""
+def test_the_box_turns_to_fit_the_segment():
+    """A slanted strip is boxed by the smallest rectangle around it, tilted up to 45 degrees
+    from upright: u along the side nearest the aligned horizontal.  Every outline point and
+    every cell inside lies in the box, a cell just off the outline included."""
+    def strip(deg, length=20, width=4):
+        a = np.radians(deg)
+        along, across = np.array([np.cos(a), np.sin(a)]), np.array([-np.sin(a), np.cos(a)])
+        return [list(100 + s * length / 2 * along + w * width / 2 * across)
+                for s, w in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+    upright = {'flip': False, 'rotate': 0}
+    for deg, half in ((30, [10, 2]), (-30, [10, 2]), (60, [2, 10]), (0, [10, 2])):
+        poly = strip(deg)
+        m, centre, h = segment_frame(poly, upright)
+        assert np.allclose(sorted(h), sorted(half)) and np.allclose(h, half), (deg, h)
+        assert np.allclose(np.abs(normalise(poly, (m, centre, h))), 1), deg
+    # the same strip in a turned recording: still boxed tight
+    _, _, h = segment_frame(strip(30), {'flip': True, 'rotate': -83})
+    assert np.isclose(np.prod(h), 20), h
+    # a cell a little off the outline's end still falls in the box
+    poly, off = strip(30), [[100 + 11 * np.cos(np.radians(30)), 100 + 11 * np.sin(np.radians(30))]]
+    frame = box_frame(poly, off, upright)
+    assert (np.abs(normalise(np.vstack([poly, off]), frame)) <= 1 + 1e-9).all()
+    passed('the box is the smallest rectangle around the segment and its cells, turned up to 45 degrees')
+
+
+def test_a_segment_boxed_unalike_on_its_frames_is_left_out():
+    """Start, middle and end outlines that box alike are boxed together; one turned or grown
+    between frames is not, and its segment gives no rows."""
+    from ms2.cell_activity_segments import box_mismatch
+    upright = {'flip': False, 'rotate': 0}
+    square = [[0, 0], [10, 0], [10, 10], [0, 10]]
+    tall = [[0, 0], [10, 0], [10, 20], [0, 20]]
+    centre = np.array([5.0, 5.0])
+    turned = [list(centre + np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]]) @ (np.array(p) - centre))
+              for a in [np.radians(30)] for p in [[0, 0], [10, 0], [10, 4], [0, 4]]]
+    strip = [[0, 0], [10, 0], [10, 4], [0, 4]]
+    assert box_mismatch({'first': square, 'mid': square, 'last': [[0, 0], [11, 0], [11, 11], [0, 11]]}, upright) is None
+    assert box_mismatch(square, upright) is None                   # one outline: nothing to compare
+    assert box_mismatch({'first': square, 'mid': None, 'last': None}, upright) is None
+    assert 'height (v)' in box_mismatch({'first': square, 'last': tall}, upright)
+    assert 'turns 30' in box_mismatch({'first': strip, 'last': turned}, upright)
+    cells = pd.DataFrame({'cell': [f'cell_{i}' for i in range(4)],
+                          'x': [2.5, 7.5, 2.5, 7.5], 'y': [2.5, 2.5, 7.5, 7.5]})
+    for w in ('start', 'end'):
+        cells[f'x_{w}'], cells[f'y_{w}'] = cells['x'], cells['y']
+    with tempfile.TemporaryDirectory() as tmp:
+        rec = write_recording(tmp, np.zeros((4, 3)), masks=False)
+        entry = {'orientation': upright, 'segments': {'2': {'first': square, 'mid': None, 'last': square},
+                                                      '3': {'first': square, 'mid': None, 'last': tall}}}
+        import warnings
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter('always')
+            table = segment_activity('r', rec, entry, cells, 2, 1)
+    assert set(table['segment']) == {'2'}, set(table['segment'])
+    assert any('segment 3 is not boxed' in str(w.message) for w in said), [str(w.message) for w in said]
+    passed('a segment whose outlines box differently between frames is not boxed')
+
+
+def test_intensity_and_cluster_maps():
+    """Per cell: its total above the floor and its level, and the maps built from them."""
     from ms2.cell_activity_segments import member_maps
     signals = np.zeros((4, 3))
     signals[0] = NOISE_FLOOR + np.array([5, 10, 15])         # total 30, upper-right
@@ -158,23 +215,20 @@ def test_intensity_cluster_maps_and_the_tight_box():
         rec = write_recording(tmp, signals, masks=False)
         cells = pd.DataFrame({'cell': [f'cell_{i}' for i in range(4)], 'level': [4, 2, 0, 0],
                               'x': [7.5, 2.5, 2.5, 7.5], 'y': [2.5, 2.5, 7.5, 7.5]})
-        # the outline reaches far beyond the cells: (0, 0)..(20, 20)
         entry = {'orientation': {'flip': False, 'rotate': 0},
-                 'segments': {'2': [[0, 0], [20, 0], [20, 20], [0, 20]]}}
-        _, loose = segment_activity('r', rec, entry, cells, 2, 1, with_members=True)
-        _, tight = segment_activity('r', rec, entry, cells, 2, 1, box_from='cells', with_members=True)
-    # around the outline all four cells crowd one quadrant; around the cells they spread over four
-    assert loose['bin'].nunique() == 1 and tight['bin'].nunique() == 4, (loose, tight)
-    assert np.allclose(sorted(np.abs(tight[['u', 'v']].to_numpy().ravel())), 1)
-    t = tight.set_index('cell')
+                 'segments': {'2': [[0, 0], [10, 0], [10, 10], [0, 10]]}}
+        _, members = segment_activity('r', rec, entry, cells, 2, 1, with_members=True)
+    assert members['bin'].nunique() == 4, members
+    assert np.allclose(np.abs(members[['u', 'v']].to_numpy()), 0.5)
+    t = members.set_index('cell')
     assert t.loc['cell_0', 'total'] == 30 and t.loc['cell_1', 'total'] == 8 and t.loc['cell_2', 'total'] == 0
     up_right = t.loc['cell_0', ['u', 'v']].tolist()
-    assert up_right == [1.0, 1.0], up_right                     # image y points down: up is +1
-    intensity = member_maps(tight, 'total', 2)['r']             # rows up from v = -1
+    assert np.allclose(up_right, [0.5, 0.5]), up_right          # image y points down: up is +1
+    intensity = member_maps(members, 'total', 2)['r']           # rows up from v = -1
     assert intensity[1, 1] == 30 and intensity[1, 0] == 8 and intensity[0, 0] == 0
-    high = member_maps(tight, None, 2, level=4)['r']
+    high = member_maps(members, None, 2, level=4)['r']
     assert high[1, 1] == 1 and high[1, 0] == 0
-    passed('intensity and cluster maps come from each cell; the tight box hugs the cells')
+    passed('intensity and cluster maps come from each cell')
 
 
 def test_gif_frames_at_each_tenth_of_the_window():
