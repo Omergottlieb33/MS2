@@ -31,6 +31,8 @@ REGION_ROOT = os.environ.get('MS2_REGION_ROOT', '/zjbd/zd1/shechtmanlab/omer/ms2
 # every cell tracked >= 10 frames, measured again beside tracks whose results were limited to
 # an ROI; it replaces those results in the list
 ALL_CELLS_DIR = 'gene_expression_all'
+# a dated folder's name: 101126, 20261110 or 2026-11-10
+DATE_FOLDER = re.compile(r'\d{6}|\d{8}|\d{4}-\d{2}-\d{2}')
 
 
 def resolve(csv_path):
@@ -141,8 +143,8 @@ def measured_all_cells(csv_path):
 
 
 def discover(roots, all_cells_only=False):
-    """Every result under roots, as recording_info rows; stage = the first folder below the
-    root, e.g. STAGE-13; root = the root it was found under.  Tracks with an ALL_CELLS_DIR result
+    """Every result under roots, as recording_info rows; group = the recording's dated
+    folder below the root, e.g. 101126 (else the folder holding it, e.g. STAGE-13); root = the root it was found under.  Tracks with an ALL_CELLS_DIR result
     list that one alone.  all_cells_only keeps the results measured on every cell alone."""
     rows = []
     for root in roots:
@@ -152,8 +154,11 @@ def discover(roots, all_cells_only=False):
             except (OSError, ValueError, KeyError) as exc:
                 info = {'csv': csv_path, 'name': os.path.basename(os.path.dirname(os.path.dirname(csv_path))),
                         'folder': os.path.basename(os.path.dirname(csv_path)), 'problem': str(exc)}
-            rel = os.path.relpath(csv_path, root).split(os.sep)
-            info['group'] = rel[0] if len(rel) > 3 else ''
+            # the recording's dated folder below the root (its stages together), else the folder it is in
+            base = os.path.relpath(os.path.dirname(info.get('rec_dir') or os.path.dirname(os.path.dirname(csv_path))), root)
+            parts = [] if base == '.' else base.split(os.sep)
+            day = next((i for i, p in enumerate(parts) if DATE_FOLDER.fullmatch(p)), None)
+            info['group'] = '/'.join(parts if day is None else parts[:day + 1])
             info['root'] = root
             if not all_cells_only or measured_all_cells(csv_path):
                 rows.append(info)

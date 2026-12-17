@@ -140,6 +140,7 @@
   <div class="top">
     <div class="row"><input type="text" id="root" spellcheck="false" style="flex:1" placeholder="results folder">
       <button id="rootGo">Scan</button></div>
+    <select id="folder" title="show the recordings of one base folder"></select>
     <input type="text" id="search" spellcheck="false" placeholder="search recordings">
     <div class="row"><input type="text" id="addPath" spellcheck="false" style="flex:1" placeholder="or add a result by its path">
       <button id="addGo">Add</button></div>
@@ -399,13 +400,28 @@ $('webList').onclick = e => {
   drawList();
   $('recMsg').textContent = `added ${r.name} to the list`;
 };
+// a recording's base folder: the root it was found under and its folder below it
+const folderOf = r => `${r.root ?? ''}|${r.group ?? ''}`;
+function drawFolders() {
+  const counts = new Map();
+  for (const r of recordings) counts.set(folderOf(r), (counts.get(folderOf(r)) || 0) + 1);
+  const pick = $('folder').value;
+  $('folder').innerHTML = `<option value="">all folders (${recordings.length})</option>` +
+    [...counts].map(([k, n]) => { const r = recordings.find(x => folderOf(x) === k);
+      return `<option value="${esc(k)}">${esc(rootLabel(r.root))} / ${esc(r.group || 'results')} (${n})</option>`; }).join('');
+  $('folder').value = counts.has(pick) ? pick : '';
+}
 function drawList() {
-  const q = $('search').value.trim().toLowerCase();
-  const shown = recordings.filter(r => !q || `${r.group} ${r.name} ${r.folder} ${(r.replaces || []).join(' ')}`.toLowerCase().includes(q));
+  drawFolders();
+  const q = $('search').value.trim().toLowerCase(), pick = $('folder').value;
+  const shown = recordings.filter(r => (!pick || folderOf(r) === pick) &&
+    (!q || `${r.group} ${r.name} ${r.folder} ${(r.replaces || []).join(' ')}`.toLowerCase().includes(q)));
+  const counts = {};
+  for (const r of shown) counts[folderOf(r)] = (counts[folderOf(r)] || 0) + 1;
   let html = '', group = null, root = null;
   for (const r of shown) {
     if (r.root !== root) { root = r.root; group = null; html += `<div class="headline">${esc(rootLabel(root))}</div>`; }
-    if (r.group !== group) { group = r.group; html += `<div class="group">${esc(group || 'results')}</div>`; }
+    if (r.group !== group) { group = r.group; html += `<div class="group">${esc(group || 'results')} · ${counts[folderOf(r)]}</div>`; }
     const i = recordings.indexOf(r);
     html += `<div class="rec ${r.problem ? 'off' : ''}" data-i="${i}" title="${esc(r.csv)}">
       <span class="n">${esc(r.name)}</span>
@@ -421,6 +437,7 @@ $('recList').onclick = e => {
   addSample(recordings[+el.dataset.i]);
 };
 $('search').oninput = drawList;
+$('folder').onchange = drawList;
 $('rootGo').onclick = scan;
 $('addGo').onclick = async () => {
   try { const r = await api('/api/analysis/resolve?path=' + enc($('addPath').value.trim().replace(/^["']+|["']+$/g, '')));
