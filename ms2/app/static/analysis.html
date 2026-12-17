@@ -827,10 +827,11 @@ async function syncRoi(s) {
   s.roiKey = key;
   return true;
 }
+// in the region: inside one of the sample's segments itself -- not the joined ROI, whose closed
+// gaps hold cells of no segment, and not every cell while that ROI is still on its way
 function inRoi(s, c) {
-  const r = s.roi || {};
-  if (!r.first && !r.mid && !r.last) return true;
-  return inOutlines(r, c);
+  const segs = Object.values(s.segments || {}).filter(o => o && (o.first || o.mid || o.last));
+  return !segs.length || segs.some(o => inOutlines(o, c));
 }
 // the same rule for an ROI or a segment's {first, mid, last} outlines: inside any on its own frame
 const inOutlines = (o, c) => !!(o.first && c.at_start && insideAny(o.first, ...c.at_start)) ||
